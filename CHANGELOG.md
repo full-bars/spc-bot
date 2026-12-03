@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Changed
+- **SPC Day 4-8 source moved and twice-daily issuances are supported.** SWOD48 moved from `/products/exper/day4-8/` to `/products/outlook/`; the aggregate graphic is `day48prob.gif`, the latest text page is `day48otlk.html`, and the outlook text source is updated too. SPC now issues Day 4-8 at `0900 UTC` during daylight saving time, `1000 UTC` during standard time, and `2130 UTC` daily; the existing 30-minute `auto_post_spc48` poll plus content-hash deduplication catches both issuances without duplicate posts.
 - **Updated dependencies**: pyo3 0.30.1, rstar 0.14.0, pydantic >=2.14.3, pytest >=9.2.0, pytest-asyncio >=1.4.1.post1.
 
 ### Fixed

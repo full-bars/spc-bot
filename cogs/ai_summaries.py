@@ -343,7 +343,7 @@ async def _fetch_outlook_text(day: str) -> str | None:
         "1": "https://www.spc.noaa.gov/products/outlook/day1otlk.txt",
         "2": "https://www.spc.noaa.gov/products/outlook/day2otlk.txt",
         "3": "https://www.spc.noaa.gov/products/outlook/day3otlk.txt",
-        "48": "https://www.spc.noaa.gov/products/exper/day4-8/",
+        "48": "https://www.spc.noaa.gov/products/outlook/day48otlk.html",
     }
     url = url_map.get(day)
     if not url:

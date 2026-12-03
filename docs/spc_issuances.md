@@ -1,6 +1,6 @@
 # SPC Convective Outlook Issuance Times & Archive Structure
 
-Reference guide for SPC product availability, issuance schedules, and historical archive access. **Last updated: 2026-06-02.**
+Reference guide for SPC product availability, issuance schedules, and historical archive access. **Last updated: 2026-12-03.**
 
 ## Archive Access
 
@@ -79,8 +79,12 @@ All four issued at **0600z and 1730z only**. (Day 2 has no 2000z issuance.)
 
 ### Day 4-8 Products
 
-- No publicly accessible historical archive. All `/products/exper/day4-8/archive/YYYY/` files return 403.
-- Rare product in practice; not worth implementing for historical queries.
+- **SWOD48 issuances:** twice daily. Initial issuance `0900z` during daylight saving time, `1000z` during standard time; additional issuance `2130z` daily. Content and text-product format are unchanged between issuances.
+- **Real-time base:** `https://www.spc.noaa.gov/products/outlook/` (moved from `https://www.spc.noaa.gov/products/exper/day4-8/` effective December 1, 2026).
+- **Aggregate graphic:** `day48prob.gif` latest; `day48prob_HHMM.gif` for a specific issuance. `HHMM` is `0900`, `1000`, or `2130`.
+- **Outlook page:** `day48otlk.html` latest; `day48otlk_HHMM.html` for a specific issuance; `day48otlk.txt` raw SWOD48 text.
+- **Associated products issued with both updates:** `SWOD48`, `PTSD48`, Day 4 `NMCGPH44O`, Day 5 `NMCGPH55O`, Day 6 `NMCGPH66O`, Day 7 `NMCGPH77O`, Day 8 `NMCGPH88O`.
+- **Archive:** `https://www.spc.noaa.gov/products/outlook/archive/YYYY/` with `day48otlk_YYYYMMDD_HHMM.html` and `day48prob_YYYYMMDD_HHMM.gif`; archived single-day graphics are PNG.
 
 ---
 

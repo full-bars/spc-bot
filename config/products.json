@@ -18,7 +18,7 @@
             "https://www.spc.noaa.gov/products/outlook/day3otlk.gif",
             "https://www.spc.noaa.gov/products/outlook/day3prob.gif"
         ],
-        "48": ["https://www.spc.noaa.gov/products/exper/day4-8/day48prob.gif"]
+        "48": ["https://www.spc.noaa.gov/products/outlook/day48prob.gif"]
     },
     "scp_image_urls": [
         "https://atlas.niu.edu/forecast/scp/cfs_week1.png",
