@@ -6,7 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **SPC Day 4-8 source moved and twice-daily issuances are supported.** SWOD48 moved from `/products/exper/day4-8/` to `/products/outlook/`; the aggregate graphic is `day48prob.gif`, the latest text page is `day48otlk.html`, and the outlook text source is updated too. SPC now issues Day 4-8 at `0900 UTC` during daylight saving time, `1000 UTC` during standard time, and `2130 UTC` daily; the existing 30-minute `auto_post_spc48` poll plus content-hash deduplication catches both issuances without duplicate posts.
-- **Updated dependencies**: pyo3 0.30.1, rstar 0.14.0, pydantic >=2.14.3, pytest >=9.2.0, pytest-asyncio >=1.4.1.post1.
+- **Updated dependencies**: pyo3 0.30.1, rstar 0.14.0, `rustls` 0.23.46, `pydantic` >=2.14.3, `aiohttp` 3.14.5, `pytz` 2026.6, `tenacity` >=9.2.1, `pytest` >=9.2.0, `pytest-asyncio` >=1.4.1.post1, `fakeredis[lua]` >=2.40.0, `mypy` >=2.4.1, `ruff` >=0.17.4, `python:3.13-slim-trixie` digest refreshed.
 
 ### Fixed
 - **A retried cancellation gets a realistic budget and gives up loudly.** The one-notice-per-warning rule stops retrying after a fixed number of failures, but the budget was five attempts — about two and a half minutes at the poll cadence, shorter than a routine Discord outage — and reaching it dropped the warning while the original post stayed visible, so the channel never learned it had ended. The budget is now thirty attempts (about fifteen minutes), a warning that reappears on a later poll starts a fresh budget, a delivered notice settles only its own warning so a channel that keeps failing still reaches the limit, and giving up logs at error level because the visible outcome is a live warning with no termination notice.
