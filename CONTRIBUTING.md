@@ -129,8 +129,11 @@ You can see which days are in partial update state via `/status`.
 
 ### SPC Day 4–8 Outlooks
 
-Posted once daily when the SPC updates the Day 4–8 graphic. Uses HEAD-based
-change detection on the static URL rather than HTML scraping.
+Posted when the SPC updates the Day 4–8 graphic. SPC issues SWOD48 twice
+daily (`0900 UTC` during daylight saving time, `1000 UTC` during standard
+time, and `2130 UTC` daily); the `auto_post_spc48` loop checks every 30 minutes
+with conditional GETs and content-hash deduplication on `day48prob.gif`, not
+HTML scraping.
 
 ### Mesoscale Discussions
 

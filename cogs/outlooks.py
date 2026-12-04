@@ -279,6 +279,11 @@ class OutlooksCog(commands.Cog):
         if tasks_:
             await asyncio.gather(*tasks_)
 
+    # SPC Day 4-8 (SWOD48) is issued twice daily: 0900 UTC during daylight
+    # saving time, 1000 UTC during standard time, and 2130 UTC every day.
+    # Keep polling well inside both issuance windows; content hashing prevents
+    # duplicate posts, and the new SPC `day48prob.gif` latest URL updates for
+    # both the morning and 2130 UTC issuances.
     @tasks.loop(minutes=30)
     async def auto_post_spc48(self):
         await self.bot.wait_until_ready()

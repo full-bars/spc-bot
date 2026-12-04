@@ -110,8 +110,8 @@ async def test_ensure_outlook_summary_html_stripping():
 
         await ensure_outlook_summary("48")
 
-        # Verify it called the directory URL
-        mock_get_text.assert_called_with("https://www.spc.noaa.gov/products/exper/day4-8/")
+        # Verify it called the new Day 4-8 outlook page URL
+        mock_get_text.assert_called_with("https://www.spc.noaa.gov/products/outlook/day48otlk.html")
         # Verify summarize_outlook was called with STRIPPED text
         # Splitting by <pre> gives "ZCZC ALL\n...TEXT...<a href='link'>ARCHIVE</a>"
         # Stripping tags gives "ZCZC ALL\n...TEXT...ARCHIVE"
