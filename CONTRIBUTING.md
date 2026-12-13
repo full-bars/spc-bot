@@ -115,9 +115,9 @@ checks if the URLs have changed since the last post. If they have, it downloads
 the images and posts them to `SPC_CHANNEL_ID`.
 
 **Partial update detection** — sometimes the SPC page updates its tab URLs before
-all images are actually available (returning placeholder content). When this
-happens, the cog enters *partial update state* for that day: it records the new
-URLs and the time it first saw them, but does not post yet.
+all images are actually available (returning placeholder or truncated mid-write
+images). When this happens, the cog enters *partial update state* for that day:
+it records the new URLs and the time it first saw them, but does not post yet.
 
 **`aggressive_check_spc` (every 20 seconds)** — only runs when `partial_update_state`
 is non-empty. It re-checks the affected days more frequently, attempting to
