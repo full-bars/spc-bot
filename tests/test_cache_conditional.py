@@ -31,7 +31,11 @@ async def test_first_poll_sends_no_conditional_headers(monkeypatch):
     async def _fake_conditional(url, etag=None, last_modified=None, **kw):
         called_with["etag"] = etag
         called_with["last_modified"] = last_modified
-        return (b"\x89PNG\r\n\x1a\n" + b"x" * 3000, 200, {"etag": '"v1"', "last_modified": ""})
+        return (
+            b"\x89PNG\r\n\x1a\n" + b"x" * 3000 + b"\x00\x00\x00\x00IEND\xaeB`\x82",
+            200,
+            {"etag": '"v1"', "last_modified": ""},
+        )
 
     monkeypatch.setattr(cache, "http_get_bytes_conditional", _fake_conditional)
     monkeypatch.setattr(cache, "ensure_session", AsyncMock())
@@ -54,7 +58,7 @@ async def test_second_poll_echoes_stored_validators(monkeypatch):
         calls.append({"etag": etag, "last_modified": last_modified})
         if len(calls) == 1:
             return (
-                b"\x89PNG\r\n\x1a\n" + b"x" * 3000,
+                b"\x89PNG\r\n\x1a\n" + b"x" * 3000 + b"\x00\x00\x00\x00IEND\xaeB`\x82",
                 200,
                 {"etag": '"v1"', "last_modified": "Wed, 01 Jan 2025 00:00:00 GMT"},
             )
@@ -115,3 +119,25 @@ async def test_placeholder_image_is_not_reported_as_update(monkeypatch):
     updated, total, data = await cache.check_partial_updates_parallel(["https://x/a"], cache={})
     assert updated == 0
     assert data == {}
+
+
+async def test_truncated_png_does_not_cache_validators(monkeypatch):
+    """A truncated PNG must not poison _validators_cache with its ETag/Last-Modified."""
+    from utils import cache
+
+    async def _fake_conditional(url, **kw):
+        return (
+            b"\x89PNG\r\n\x1a\n" + b"\x00" * 16376,
+            200,
+            {"etag": '"trunc"', "last_modified": "Sat, 12 Dec 2026 01:02:49 GMT"},
+        )
+
+    monkeypatch.setattr(cache, "http_get_bytes_conditional", _fake_conditional)
+    monkeypatch.setattr(cache, "ensure_session", AsyncMock())
+
+    updated, total, data = await cache.check_partial_updates_parallel(
+        ["https://x/trunc.png"], cache={}
+    )
+    assert updated == 0
+    assert data == {}
+    assert cache._validators_get("https://x/trunc.png") == {}

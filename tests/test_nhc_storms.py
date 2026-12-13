@@ -170,7 +170,7 @@ async def test_download_cone_image_uses_full_coneimage_not_thumbnail():
     """The embed must use the full-size cone graphic, not the 60px _sm thumb."""
     from cogs.tropical_tracker import _download_cone_image
 
-    cone_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 4096
+    cone_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 4096 + b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
     def _fake_get_bytes(url, retries=2, timeout=15):
         if url.endswith(".shtml?cone"):
@@ -188,7 +188,7 @@ async def test_download_satellite_image_extracts_selected_product():
     """The floater page's FloaterStatic{PRODUCT} frame for the chosen product."""
     from cogs.tropical_tracker import _download_satellite_image
 
-    sat_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 4096
+    sat_jpg = b"\xff\xd8\xff\xe0" + b"\x00" * 4096 + b"\xff\xd9"
     floater_html = (
         "<html>"
         "<input type='hidden' id='FloaterStaticGEOCOLOR' value='https://cdn/geocolor.jpg'>"

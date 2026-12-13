@@ -14,8 +14,8 @@ class TestValidateImageCacheBatch:
     @pytest.fixture
     def sample_images(self):
         """Sample image data for testing."""
-        # Valid image: > 2048 bytes
-        valid_image = b"\x89PNG\r\n\x1a\n" + b"\x00" * 3000
+        # Valid image: > 2048 bytes with PNG IEND trailer
+        valid_image = b"\x89PNG\r\n\x1a\n" + b"\x00" * 3000 + b"\x00\x00\x00\x00IEND\xaeB`\x82"
 
         # Placeholder: < 2048 bytes
         placeholder = b"<html>Not Found</html>"
@@ -82,8 +82,9 @@ class TestValidateImageCacheBatch:
 
     def test_large_batch(self):
         """Should handle large batches efficiently."""
+        png_iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
         items = [
-            (f"https://example.com/image{i}.png", b"\x89PNG\r\n\x1a\n" + b"data" * 1000)
+            (f"https://example.com/image{i}.png", b"\x89PNG\r\n\x1a\n" + b"data" * 1000 + png_iend)
             for i in range(100)
         ]
         results = validate_image_cache_batch(items)
@@ -92,9 +93,11 @@ class TestValidateImageCacheBatch:
     def test_placeholder_threshold_boundary(self):
         """Should correctly apply 2048 byte threshold."""
         png_header = b"\x89PNG\r\n\x1a\n"
-        exact_threshold = png_header + b"x" * (2048 - len(png_header))
-        below_threshold = png_header + b"x" * (2047 - len(png_header))
-        above_threshold = png_header + b"x" * (2049 - len(png_header))
+        png_iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        pad_len = 2048 - len(png_header) - len(png_iend)
+        exact_threshold = png_header + b"x" * pad_len + png_iend
+        below_threshold = png_header + b"x" * (pad_len - 1) + png_iend
+        above_threshold = png_header + b"x" * (pad_len + 1) + png_iend
 
         batch = [
             ("exact", exact_threshold),
@@ -110,3 +113,19 @@ class TestValidateImageCacheBatch:
         assert exact_is_placeholder is False
         assert below_is_placeholder is True
         assert above_is_placeholder is False
+
+    def test_detects_truncated_png_and_jpeg_matching_python(self):
+        """Rust and Python batch validators must both reject truncated PNG/JPEG."""
+        items = [
+            ("https://example.com/trunc.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16376),
+            (
+                "https://example.com/valid.png",
+                b"\x89PNG\r\n\x1a\n" + b"\x00" * 3000 + b"\x00\x00\x00\x00IEND\xaeB`\x82",
+            ),
+            ("https://example.com/trunc.jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 3000),
+            ("https://example.com/valid.jpg", b"\xff\xd8\xff\xe0" + b"\x00" * 3000 + b"\xff\xd9"),
+        ]
+        rust_results = validate_image_cache_batch(items)
+        py_results = validate_image_cache_batch_py(items)
+        assert rust_results == py_results
+        assert [r[2] for r in rust_results] == [True, False, True, False]

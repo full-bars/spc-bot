@@ -98,6 +98,20 @@ def is_placeholder_image(content: bytes) -> bool:
             f"treating as placeholder"
         )
         return True
+    if content.startswith(b"\x89PNG\r\n\x1a\n") and b"IEND\xaeB`\x82" not in content[-16:]:
+        logger.warning(
+            f"Truncated PNG detected: {len(content)} bytes, missing IEND trailer, "
+            f"treating as placeholder"
+        )
+        return True
+    if content.startswith(b"\xff\xd8\xff") and not content.rstrip(b"\x00\r\n ").endswith(
+        b"\xff\xd9"
+    ):
+        logger.warning(
+            f"Truncated JPEG detected: {len(content)} bytes, missing EOI marker (0xFFD9), "
+            f"treating as placeholder"
+        )
+        return True
     if _KNOWN_PLACEHOLDER_HASHES:
         h = calculate_hash_bytes(content)
         if h in _KNOWN_PLACEHOLDER_HASHES:

@@ -46,11 +46,24 @@ pub fn validate_image_cache_batch(
                     content[start..].starts_with(b"<svg") || content[start..].starts_with(b"<?xml")
                 };
 
-            if !has_magic
-                || (content.len() >= 6
-                    && content.starts_with(b"GIF")
-                    && *content.last().unwrap() != 0x3B)
-            {
+            let is_truncated_gif = content.len() >= 6
+                && content.starts_with(b"GIF")
+                && *content.last().unwrap() != 0x3B;
+            let is_truncated_png = content.starts_with(b"\x89PNG\r\n\x1a\n") && {
+                let tail_start = content.len().saturating_sub(16);
+                !content[tail_start..]
+                    .windows(8)
+                    .any(|w| w == b"IEND\xaeB`\x82")
+            };
+            let is_truncated_jpeg = content.starts_with(b"\xff\xd8\xff") && {
+                let mut end = content.len();
+                while end > 0 && matches!(content[end - 1], 0x00 | b'\r' | b'\n' | b' ') {
+                    end -= 1;
+                }
+                end < 2 || &content[end - 2..end] != b"\xff\xd9"
+            };
+
+            if !has_magic || is_truncated_gif || is_truncated_png || is_truncated_jpeg {
                 is_placeholder = true;
             }
         }

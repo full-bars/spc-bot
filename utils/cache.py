@@ -214,6 +214,13 @@ async def download_single_image(
         logger.warning(f"Failed to download {url} (status={status})")
         return None, None, None
 
+    if is_placeholder_image(content):
+        logger.info(
+            f"Downloaded placeholder/tiny image for {url} (size={len(content)}), "
+            f"treating as no-update"
+        )
+        return None, content, None
+
     if validators and (validators.get("etag") or validators.get("last_modified")):
         _validators_set(url, validators)
         try:
@@ -224,13 +231,6 @@ async def download_single_image(
             )
         except Exception as e:
             logger.debug(f"set_validators failed for {url}: {e}")
-
-    if is_placeholder_image(content):
-        logger.info(
-            f"Downloaded placeholder/tiny image for {url} (size={len(content)}), "
-            f"treating as no-update"
-        )
-        return None, content, None
 
     h = calculate_hash_bytes(content)
 
@@ -291,6 +291,9 @@ async def check_partial_updates_parallel(
         if content is None or status != 200:
             return url, 0
 
+        if is_placeholder_image(content):
+            return url, 0
+
         if validators and (validators.get("etag") or validators.get("last_modified")):
             _validators_set(url, validators)
             try:
@@ -301,9 +304,6 @@ async def check_partial_updates_parallel(
                 )
             except Exception as e:
                 logger.debug(f"set_validators failed for {url}: {e}")
-
-        if is_placeholder_image(content):
-            return url, 0
 
         h = calculate_hash_bytes(content)
         if url not in cache or cache.get(url) != h:

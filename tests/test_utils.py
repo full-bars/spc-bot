@@ -38,11 +38,25 @@ class TestChangeDetection:
         from utils.change_detection import is_placeholder_image
 
         png_header = b"\x89PNG\r\n\x1a\n"
-        assert is_placeholder_image(png_header + b"x" * 2040) is False
-        assert is_placeholder_image(png_header + b"x" * 50000) is False
+        png_iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        assert is_placeholder_image(png_header + b"x" * 2040 + png_iend) is False
+        assert is_placeholder_image(png_header + b"x" * 50000 + png_iend) is False
 
         # Invalid magic bytes should be treated as placeholder/invalid
         assert is_placeholder_image(b"x" * 2048) is True
+
+    def test_is_placeholder_image_png_and_jpeg_truncation(self):
+        from utils.change_detection import is_placeholder_image
+
+        png_header = b"\x89PNG\r\n\x1a\n"
+        png_iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        # Truncated PNG (e.g. mid-write 16 KiB file without IEND)
+        assert is_placeholder_image(png_header + b"\x00" * 16376) is True
+        assert is_placeholder_image(png_header + b"\x00" * 4000 + png_iend) is False
+
+        # Truncated JPEG (valid SOI without EOI 0xFFD9)
+        assert is_placeholder_image(b"\xff\xd8\xff\xe0" + b"\x00" * 4000) is True
+        assert is_placeholder_image(b"\xff\xd8\xff\xe0" + b"\x00" * 4000 + b"\xff\xd9") is False
 
     def test_is_placeholder_image_gif_truncation(self):
         from utils.change_detection import is_placeholder_image
@@ -57,7 +71,8 @@ class TestChangeDetection:
 
         # Non-GIF content with 0x3B at end (should not falsely trigger)
         png_header = b"\x89PNG\r\n\x1a\n"
-        non_gif = png_header + b"\x00" * 3000 + b"\x3b"
+        png_iend = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+        non_gif = png_header + b"\x00" * 3000 + png_iend
         assert is_placeholder_image(non_gif) is False
 
     def test_get_cache_path_for_url(self):
