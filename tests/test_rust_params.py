@@ -192,3 +192,14 @@ def test_bunkers_height_weighted_irregular_profile():
         "wind_spd": np.insert(data["wind_spd"], 3, speed),
     }
     np.testing.assert_allclose(compute_bunkers(refined), actual, atol=1e-8)
+
+
+def test_bunkers_accepts_surface_observation_at_10m():
+    data = {
+        "altitude": np.array([0.01, 0.3, 0.5, 2.0, 5.5, 6.0]),
+        "wind_dir": np.array([140.0, 150.0, 165.0, 190.0, 220.0, 240.0]),
+        "wind_spd": np.array([10.0, 15.0, 20.0, 30.0, 35.0, 40.0]),
+    }
+    right, left, mean = compute_bunkers(data)
+    assert all(np.isfinite(value) for value in (*right, *left, *mean))
+    assert right[1] > 0 and left[1] > 0

@@ -278,7 +278,7 @@ pub fn compute_bunkers(
     if altitude.len() < 2
         || wind_dir.len() != altitude.len()
         || wind_spd.len() != altitude.len()
-        || altitude[0] >= 0.5
+        || altitude[0] > 0.5
         || *altitude.last().unwrap() < 6.0
         || altitude.windows(2).any(|w| w[1] <= w[0])
     {
@@ -307,8 +307,9 @@ pub fn compute_bunkers(
     };
     let mnu6 = layer_mean(&u_all, altitude[0], 6.0);
     let mnv6 = layer_mean(&v_all, altitude[0], 6.0);
-    let shru = layer_mean(&u_all, 5.5, 6.0) - layer_mean(&u_all, altitude[0], 0.5);
-    let shrv = layer_mean(&v_all, 5.5, 6.0) - layer_mean(&v_all, altitude[0], 0.5);
+    let low_top = 0.5_f64.max(altitude[0] + 1e-9);
+    let shru = layer_mean(&u_all, 5.5, 6.0) - layer_mean(&u_all, altitude[0], low_top);
+    let shrv = layer_mean(&v_all, 5.5, 6.0) - layer_mean(&v_all, altitude[0], low_top);
     let shear_mag = shru.hypot(shrv);
     if !shear_mag.is_finite() || shear_mag < 1e-10 {
         return Ok((
