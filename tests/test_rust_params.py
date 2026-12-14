@@ -203,3 +203,14 @@ def test_bunkers_accepts_surface_observation_at_10m():
     right, left, mean = compute_bunkers(data)
     assert all(np.isfinite(value) for value in (*right, *left, *mean))
     assert right[1] > 0 and left[1] > 0
+
+
+def test_bunkers_accepts_repeated_heights():
+    data = {
+        "altitude": np.array([0.01, 0.2, 0.2, 1.0, 3.0, 5.5, 6.0, 7.0, 7.0]),
+        "wind_dir": np.array([140.0, 150.0, 150.0, 160.0, 190.0, 220.0, 230.0, 240.0, 240.0]),
+        "wind_spd": np.array([10.0, 15.0, 15.0, 20.0, 30.0, 35.0, 40.0, 45.0, 45.0]),
+    }
+    expected = compute_bunkers_py(data)
+    assert np.all(np.isfinite(expected))
+    np.testing.assert_allclose(compute_bunkers(data), expected, atol=1e-8)

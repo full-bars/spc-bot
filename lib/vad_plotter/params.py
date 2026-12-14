@@ -158,7 +158,7 @@ _BUNKERS_OFFSET_KTS = 7.5 * 1.94  # 7.5 m/s lateral offset from mean wind (Bunke
 def compute_bunkers_py(data: Dict[str, Any]) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
     alt = np.asarray(data['altitude'], dtype=float)
     u, v = vec2comp(np.asarray(data['wind_dir']), np.asarray(data['wind_spd']))
-    if len(alt) < 2 or alt[0] > 0.5 or alt[-1] < 6 or np.any(np.diff(alt) <= 0):
+    if len(alt) < 2 or alt[0] > 0.5 or alt[-1] < 6 or np.any(np.diff(alt) < 0):
         return ((np.nan, np.nan),) * 3
 
     def layer_mean(values, bottom, top):

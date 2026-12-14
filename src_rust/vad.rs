@@ -280,7 +280,7 @@ pub fn compute_bunkers(
         || wind_spd.len() != altitude.len()
         || altitude[0] > 0.5
         || *altitude.last().unwrap() < 6.0
-        || altitude.windows(2).any(|w| w[1] <= w[0])
+        || altitude.windows(2).any(|w| w[1] < w[0])
     {
         return Ok(missing);
     }
