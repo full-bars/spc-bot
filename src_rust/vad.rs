@@ -270,82 +270,54 @@ pub fn compute_bunkers(
         ));
     }
 
-    let hght = 6.0; // Height in same units as altitude (km)
-    let d = 7.5 * 1.94;
-
-    // Convert all wind vectors to u/v components
-    let mut u_all = Vec::new();
-    let mut v_all = Vec::new();
-    for i in 0..wind_dir.len() {
+    let missing = (
+        (f64::NAN, f64::NAN),
+        (f64::NAN, f64::NAN),
+        (f64::NAN, f64::NAN),
+    );
+    if altitude.len() < 2
+        || wind_dir.len() != altitude.len()
+        || wind_spd.len() != altitude.len()
+        || altitude[0] >= 0.5
+        || *altitude.last().unwrap() < 6.0
+        || altitude.windows(2).any(|w| w[1] <= w[0])
+    {
+        return Ok(missing);
+    }
+    let mut u_all = Vec::with_capacity(altitude.len());
+    let mut v_all = Vec::with_capacity(altitude.len());
+    for i in 0..altitude.len() {
         let (u, v) = vec2comp(wind_dir[i], wind_spd[i])?;
         u_all.push(u);
         v_all.push(v);
     }
-
-    // Interpolate u/v to the target height (6 in same units as altitude)
-    let u_hght = _interp_linear(&altitude, &u_all, hght);
-    let v_hght = _interp_linear(&altitude, &v_all, hght);
-
-    // Clip profile: find where altitude[i] <= hght < altitude[i+1]
-    // Then include all points up to i and append the interpolated value
-    let mut clip_idx: Option<usize> = None;
-    for i in 0..(altitude.len() - 1) {
-        if altitude[i] <= hght && hght < altitude[i + 1] {
-            clip_idx = Some(i);
-            break;
-        }
-    }
-
-    let mut u_clip = Vec::new();
-    let mut v_clip = Vec::new();
-
-    if let Some(idx) = clip_idx {
-        // Normal case: hght is between two points
-        for i in 0..=idx {
-            u_clip.push(u_all[i]);
-            v_clip.push(v_all[i]);
-        }
-    } else if !altitude.is_empty() && altitude[altitude.len() - 1] <= hght {
-        // Edge case: hght is at or beyond the last point
-        // Include all points
+    let layer_mean = |values: &[f64], bottom: f64, top: f64| -> f64 {
+        let mut previous_z = bottom;
+        let mut previous_v = _interp_linear(&altitude, values, bottom);
+        let mut total = 0.0;
         for i in 0..altitude.len() {
-            if altitude[i] <= hght {
-                u_clip.push(u_all[i]);
-                v_clip.push(v_all[i]);
+            if altitude[i] > bottom && altitude[i] < top {
+                total += (previous_v + values[i]) * (altitude[i] - previous_z) / 2.0;
+                previous_z = altitude[i];
+                previous_v = values[i];
             }
         }
-    } else {
-        // hght is below all points or other edge case - return NaN
+        let end = _interp_linear(&altitude, values, top);
+        (total + (previous_v + end) * (top - previous_z) / 2.0) / (top - bottom)
+    };
+    let mnu6 = layer_mean(&u_all, altitude[0], 6.0);
+    let mnv6 = layer_mean(&v_all, altitude[0], 6.0);
+    let shru = layer_mean(&u_all, 5.5, 6.0) - layer_mean(&u_all, altitude[0], 0.5);
+    let shrv = layer_mean(&v_all, 5.5, 6.0) - layer_mean(&v_all, altitude[0], 0.5);
+    let shear_mag = shru.hypot(shrv);
+    if !shear_mag.is_finite() || shear_mag < 1e-10 {
         return Ok((
             (f64::NAN, f64::NAN),
             (f64::NAN, f64::NAN),
-            (f64::NAN, f64::NAN),
+            comp2vec(mnu6, mnv6)?,
         ));
     }
-
-    // Append interpolated value at target height
-    u_clip.push(u_hght);
-    v_clip.push(v_hght);
-
-    if u_clip.len() < 2 {
-        return Ok((
-            (f64::NAN, f64::NAN),
-            (f64::NAN, f64::NAN),
-            (f64::NAN, f64::NAN),
-        ));
-    }
-
-    // Mean wind 0-6km: average of u/v components
-    let mnu6 = u_clip.iter().sum::<f64>() / u_clip.len() as f64;
-    let mnv6 = v_clip.iter().sum::<f64>() / v_clip.len() as f64;
-
-    // Shear: difference between top (interpolated at hght) and bottom (surface)
-    let shru = u_hght - u_all[0];
-    let shrv = v_hght - v_all[0];
-
-    // Bunkers displacement: perpendicular to shear
-    let shear_mag = (shru * shru + shrv * shrv).sqrt();
-    let tmp = if shear_mag > 0.01 { d / shear_mag } else { 0.0 };
+    let tmp = 7.5 * 1.94 / shear_mag;
 
     // Right and left storm motions
     let rstu = mnu6 + (tmp * shrv);

@@ -172,3 +172,23 @@ class TestRustFallback:
         """SRH should fall back to Python gracefully."""
         result = compute_srh(sample_vad_data, (250.0, 20.0), 3000.0)
         assert isinstance(result, (int, float, np.floating))
+
+
+def test_bunkers_height_weighted_irregular_profile():
+    data = {
+        "altitude": np.array([0.01, 0.3, 0.5, 2.0, 5.5, 6.0]),
+        "wind_dir": np.array([90.0, 130.0, 150.0, 190.0, 220.0, 240.0]),
+        "wind_spd": np.array([10.0, 15.0, 20.0, 30.0, 35.0, 40.0]),
+    }
+    expected = compute_bunkers_py(data)
+    actual = compute_bunkers(data)
+    np.testing.assert_allclose(actual, expected, atol=1e-8)
+    # A linear profile has the same result after adding an interpolated point.
+    u, v = vec2comp(data["wind_dir"], data["wind_spd"])
+    direction, speed = comp2vec((u[2] + u[3]) / 2, (v[2] + v[3]) / 2)
+    refined = {
+        "altitude": np.insert(data["altitude"], 3, 1.25),
+        "wind_dir": np.insert(data["wind_dir"], 3, direction),
+        "wind_spd": np.insert(data["wind_spd"], 3, speed),
+    }
+    np.testing.assert_allclose(compute_bunkers(refined), actual, atol=1e-8)

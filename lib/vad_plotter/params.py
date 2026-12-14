@@ -156,25 +156,26 @@ _BUNKERS_OFFSET_KTS = 7.5 * 1.94  # 7.5 m/s lateral offset from mean wind (Bunke
 
 
 def compute_bunkers_py(data: Dict[str, Any]) -> Tuple[Tuple[float, float], Tuple[float, float], Tuple[float, float]]:
-    d = _BUNKERS_OFFSET_KTS
-    hght = 6
+    alt = np.asarray(data['altitude'], dtype=float)
+    u, v = vec2comp(np.asarray(data['wind_dir']), np.asarray(data['wind_spd']))
+    if len(alt) < 2 or alt[0] >= 0.5 or alt[-1] < 6 or np.any(np.diff(alt) <= 0):
+        return ((np.nan, np.nan),) * 3
 
-    u, v = vec2comp(data['wind_dir'], data['wind_spd'])
-    u_hght, v_hght = interp(u, v, data['altitude'], hght)
-    u_clip = _clip_profile(u, data['altitude'], hght, u_hght)
-    v_clip = _clip_profile(v, data['altitude'], hght, v_hght)
+    def layer_mean(values, bottom, top):
+        z = np.concatenate(([bottom], alt[(alt > bottom) & (alt < top)], [top]))
+        vals = np.interp(z, alt, values)
+        return np.sum((vals[:-1] + vals[1:]) * np.diff(z) / 2) / (top - bottom)
 
-    mnu6 = u_clip.mean()
-    mnv6 = v_clip.mean()
-
-    shru = u_hght - u[0]
-    shrv = v_hght - v[0]
-
-    tmp = d / np.hypot(shru, shrv)
-    rstu = mnu6 + (tmp * shrv)
-    rstv = mnv6 - (tmp * shru)
-    lstu = mnu6 - (tmp * shrv)
-    lstv = mnv6 + (tmp * shru)
+    mnu6, mnv6 = layer_mean(u, alt[0], 6), layer_mean(v, alt[0], 6)
+    shru = layer_mean(u, 5.5, 6) - layer_mean(u, alt[0], 0.5)
+    shrv = layer_mean(v, 5.5, 6) - layer_mean(v, alt[0], 0.5)
+    shear = np.hypot(shru, shrv)
+    if not np.isfinite(shear) or shear < 1e-10:
+        return ((np.nan, np.nan), (np.nan, np.nan),
+                tuple(float(x) for x in comp2vec(mnu6, mnv6)))
+    tmp = _BUNKERS_OFFSET_KTS / shear
+    rstu, rstv = mnu6 + tmp * shrv, mnv6 - tmp * shru
+    lstu, lstv = mnu6 - tmp * shrv, mnv6 + tmp * shru
 
     return (
         tuple(float(x) for x in comp2vec(rstu, rstv)), # type: ignore

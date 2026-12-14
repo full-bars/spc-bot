@@ -48,6 +48,8 @@ def _fmt(val: Any, fmt: str = "%d", suffix: str = "") -> str:
     else:
         if np.any(np.isnan(val)):
             return "--"
+    if fmt.endswith("d") and np.isscalar(val):
+        val = int(np.floor(val + 0.5))
     return (fmt % val) + suffix
 
 
@@ -58,9 +60,10 @@ def _plot_param_table(
     trans = pylab.gca().transAxes
     ls = 0.028
     x0 = 1.02
-    col1 = x0 + 0.11
-    col2 = x0 + 0.20
-    col3 = x0 + 0.285
+    col1 = x0 + 0.12
+    col2 = x0 + 0.21
+    col3 = x0 + 0.30
+    col4 = x0 + 0.40
 
     kw = dict(color="k", fontsize=9, clip_on=False, transform=trans)
     kwb = dict(
@@ -73,7 +76,7 @@ def _plot_param_table(
 
     def hline(y: float) -> None:
         line = Line2D(
-            [x0, x0 + 0.40],
+            [x0, x0 + 0.47],
             [y] * 2,
             color="k",
             linestyle="-",
@@ -84,7 +87,7 @@ def _plot_param_table(
 
     y = 1.0 - ls * 0.5
     pylab.text(
-        x0 + 0.175,
+        x0 + 0.235,
         y,
         "Parameters",
         ha="center",
@@ -111,7 +114,11 @@ def _plot_param_table(
         color="k",
     )
     pylab.text(
-        col2,
+        col2, y, "LNBS\n(kts)", ha="center", va="top", fontsize=8,
+        fontweight="bold", clip_on=False, transform=trans, color="k",
+    )
+    pylab.text(
+        col3,
         y,
         "SR Flow\n(kts)",
         ha="center",
@@ -123,7 +130,7 @@ def _plot_param_table(
         color="k",
     )
     pylab.text(
-        col3,
+        col4,
         y,
         "SRH\n(m²/s²)",
         ha="center",
@@ -143,8 +150,9 @@ def _plot_param_table(
     ]:
         pylab.text(x0, y, label, **kwb)
         pylab.text(col1, y, _fmt(parameters.get(bkey, np.nan)), ha="center", **kw)
-        pylab.text(col2, y, _fmt(parameters.get(fkey, np.nan)), ha="center", **kw)
-        pylab.text(col3, y, _fmt(parameters.get(skey, np.nan)), ha="center", **kw)
+        pylab.text(col2, y, "--", ha="center", **kw)
+        pylab.text(col3, y, _fmt(parameters.get(fkey, np.nan)), ha="center", **kw)
+        pylab.text(col4, y, _fmt(parameters.get(skey, np.nan)), ha="center", **kw)
         y -= ls
 
     pylab.text(x0, y, "0-6 km", **kwb)
@@ -162,7 +170,7 @@ def _plot_param_table(
         d, s = parameters[key]
         pylab.text(x0, y, label, **kwb)
         pylab.text(
-            x0 + 0.40,
+            x0 + 0.47,
             y,
             _fmt(d, "%03d") + "/" + _fmt(s, "%02d") + " kts",
             ha="right",
@@ -173,7 +181,7 @@ def _plot_param_table(
     dtm_d, dtm_s = parameters.get("dtm", (np.nan, np.nan))
     pylab.text(x0, y, "Deviant Tor Motion (DTM):", **kwb)
     pylab.text(
-        x0 + 0.40,
+        x0 + 0.47,
         y,
         _fmt(dtm_d, "%03d") + "/" + _fmt(dtm_s, "%02d") + " kts",
         ha="right",
@@ -185,7 +193,7 @@ def _plot_param_table(
 
     pylab.text(x0, y, "Critical Angle:", **kwb)
     pylab.text(
-        x0 + 0.40,
+        x0 + 0.47,
         y,
         _fmt(parameters.get("critical", np.nan), "%d", "°"),
         ha="right",
@@ -361,6 +369,50 @@ def _plot_background(min_u: float, max_u: float, min_v: float, max_v: float) -> 
             )
 
 
+def _plot_sr_wind(data: Dict[str, Any], parameters: Dict[str, Any]) -> None:
+    """Draw storm-relative speed (knots) against height above radar (km)."""
+    ax = pylab.gcf().add_axes((0.765, 0.05, 0.29, 0.47))
+    ax.set_xlim(0, 70)
+    ax.set_ylim(0, 12)
+    ax.axhspan(0, 2, xmin=19.44 / 70, color="#e9e9e9")
+    ax.axhspan(9, 11, xmin=40 / 70, color="#e9e9e9")
+    ax.text(44.7, 1, "Peters et al. (2020)\nSupercell", color="#aaaaaa",
+            ha="center", va="center", fontsize=9)
+    ax.text(55, 10, "Classic\nSupercell", color="#aaaaaa",
+            ha="center", va="center", fontsize=9)
+    ax.set_xticks(np.arange(0, 71, 10))
+    ax.set_yticks(np.arange(0, 13, 1))
+    ax.set_xticklabels(["0", "10", "20", "30", "40", "50", "60", "kts"])
+    ax.tick_params(labelsize=10, length=0, pad=2)
+    ax.grid(True, linestyle=(0, (3, 4)), color="#999999", linewidth=0.6)
+    ax.set_title("SR Wind vs. Height", fontsize=11, pad=5)
+
+    alt = np.asarray(data["altitude"], dtype=float)
+    u, v = vec2comp(np.asarray(data["wind_dir"]), np.asarray(data["wind_spd"]))
+    storm_u, storm_v = vec2comp(*parameters["storm_motion"])
+    if not np.isfinite(storm_u) or not np.isfinite(storm_v) or not len(alt):
+        ax.text(0.5, 0.5, "Storm motion unavailable", transform=ax.transAxes,
+                ha="center", va="center", fontsize=7)
+        return
+    speed = np.hypot(u - storm_u, v - storm_v)
+    # A synthetic surface observation is prepended with zero RMS error.
+    has_surface = len(alt) > 1 and alt[0] <= 0.01 and data["rms_error"][0] == 0
+    if has_surface:
+        ax.plot(speed[:2], alt[:2], color="red", linestyle="--", linewidth=1.2)
+    ax.plot(speed[1:] if has_surface else speed, alt[1:] if has_surface else alt,
+            color="red", linewidth=1.5)
+    for bottom, top in ((0, 2), (4, 6), (9, 11)):
+        # Do not extrapolate layer means beyond the observed profile.
+        lower = max(bottom, alt[0]) if bottom == 0 else bottom
+        if len(alt) < 2 or lower >= top or alt[0] > lower or alt[-1] < top:
+            continue
+        z = np.concatenate(([lower], alt[(alt > lower) & (alt < top)], [top]))
+        values = np.interp(z, alt, speed)
+        if np.all(np.isfinite(values)):
+            mean = np.sum((values[1:] + values[:-1]) * np.diff(z) * 0.5) / (top - lower)
+            ax.plot([mean, mean], [lower, top], "k--", linewidth=1)
+
+
 def plot_hodograph(
     data: Dict[str, Any],
     parameters: Dict[str, Any],
@@ -441,6 +493,8 @@ def plot_hodograph(
     else:
         pylab.title(img_title)
 
+    if not sfc_wind_str:
+        sfc_wind_str = "Surface wind unavailable; lowest radar wind used"
     if sfc_wind_str:
         pylab.text(
             0.0,
@@ -464,6 +518,7 @@ def plot_hodograph(
         color="#888888",
     )
 
+    _plot_sr_wind(data, parameters)
     pylab.savefig(img_file_name, dpi=pylab.gcf().dpi, bbox_inches="tight")
     pylab.close()
 
@@ -538,6 +593,7 @@ def plot_hodograph_gif(
         pylab.yticks([])
         pylab.title(title, fontsize=11)
 
+        _plot_sr_wind(vad, params)
         buf = io.BytesIO()
         pylab.savefig(buf, format="png", dpi=100, bbox_inches="tight")
         pylab.close()

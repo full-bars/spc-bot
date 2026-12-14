@@ -9,20 +9,13 @@ from utils.http import http_get_bytes
 logger = logging.getLogger("spc_bot")
 
 
-async def get_asos_surface_wind(
-    radar_lat: float,
-    radar_lon: float,
-    vwp_time: Optional[datetime] = None,
-    radius_km: float = 150,
-) -> Optional[Tuple[int, int, str]]:
-    """
-    Find the nearest ASOS surface wind valid at or just before the VWP scan time.
-    vwp_time: datetime object (UTC) of the VWP scan. If None, uses current time.
-    """
+async def fetch_asos_observations(
+    radar_lat: float, radar_lon: float, radius_km: float = 150,
+) -> list:
     deg = radius_km / 111.0
     url = "https://aviationweather.gov/api/data/metar"
     params = {
-        "bbox": f"{radar_lat-deg},{radar_lon-deg},{radar_lat+deg},{radar_lon+deg}",
+        "bbox": f"{radar_lat-deg:.2f},{radar_lon-deg:.2f},{radar_lat+deg:.2f},{radar_lon+deg:.2f}",
         "format": "json",
         "hours": 2,
     }
@@ -40,12 +33,16 @@ async def get_asos_surface_wind(
         )
         if status != 200 or not content:
             logger.warning(f"[ASOS] Fetch failed with status {status}")
-            return None
+            return []
         stations = json.loads(content)
     except Exception as e:
         logger.warning(f"[ASOS] Fetch failed: {e}")
-        return None
+        return []
+    return stations
 
+
+def select_asos_surface_wind(stations, radar_lat, radar_lon, vwp_time=None, radius_km=150):
+    """Choose the nearest usable observation at the profile time."""
     if vwp_time is None:
         ref_ts = datetime.now(timezone.utc).timestamp()
     else:
@@ -63,7 +60,7 @@ async def get_asos_surface_wind(
         if lat is None or lon is None or wdir is None or wspd is None:
             continue
         if str(wdir).upper() == "VRB":
-            wdir = 0
+            continue
 
         if obs_ts > ref_ts + 60:
             continue
@@ -71,6 +68,8 @@ async def get_asos_surface_wind(
             continue
 
         dist = _haversine_km(radar_lat, radar_lon, lat, lon)
+        if dist > radius_km:
+            continue
 
         if sid not in best_by_station or obs_ts > best_by_station[sid]["obs_ts"]:
             best_by_station[sid] = {
@@ -95,3 +94,11 @@ async def get_asos_surface_wind(
         f"({best['dist']:.0f} km, ob time {obs_dt}UTC)"
     )
     return (best["wdir"], best["wspd"], best["sid"])
+
+
+async def get_asos_surface_wind(
+    radar_lat: float, radar_lon: float, vwp_time: Optional[datetime] = None,
+    radius_km: float = 150,
+) -> Optional[Tuple[int, int, str]]:
+    stations = await fetch_asos_observations(radar_lat, radar_lon, radius_km)
+    return select_asos_surface_wind(stations, radar_lat, radar_lon, vwp_time, radius_km)

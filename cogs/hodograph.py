@@ -9,6 +9,7 @@ import discord
 from discord.ext import commands
 
 from lib.vad_plotter.vad import vad_plotter
+from lib.vad_plotter.asos import fetch_asos_observations, select_asos_surface_wind
 from lib.vad_plotter.vad_reader import download_vads_batch
 from lib.vad_plotter.params import compute_parameters
 from lib.vad_plotter.plot import plot_hodograph_gif
@@ -252,6 +253,17 @@ async def generate_hodogif(
             except discord.NotFound:
                 pass
             return
+
+        # Fetch observations once, then select one valid for each frame's time.
+        try:
+            lat, lon = vads[0]._radar_latitude, vads[0]._radar_longitude
+            observations = await fetch_asos_observations(lat, lon)
+            for vad in vads:
+                surface = select_asos_surface_wind(observations, lat, lon, vad["time"])
+                if surface is not None:
+                    vad.add_surface_wind(surface[:2])
+        except Exception:
+            logger.exception("[HODO] Surface wind lookup failed for GIF %s", site)
 
         params_list = [compute_parameters(v, "right-mover") for v in vads]
 
