@@ -113,10 +113,7 @@ jobs:
 
   docker-build:
     # Verify the image builds on all pushes and PRs.
-    # ARM64 uses a persistent local disk cache on the self-hosted runner so
-    # Cartopy/arm-pyart wheel compilation is skipped on every run after the
-    # first. amd64 uses the GHA layer cache (ephemeral runner has no local disk
-    # to persist across jobs).
+    # Both architectures use the GHA layer cache on GitHub-hosted runners.
     needs: [test, mypy, rust]
     strategy:
       matrix:
@@ -126,9 +123,9 @@ jobs:
             cache-from: type=gha,scope=build-linux/amd64
             cache-to: type=gha,mode=max,scope=build-linux/amd64
           - platform: linux/arm64
-            runner: [self-hosted, Linux, ARM64]
-            cache-from: type=local,src=/mnt/storage/actions-runner/.buildx-cache/spc-bot
-            cache-to: type=local,dest=/mnt/storage/actions-runner/.buildx-cache/spc-bot-new,mode=max
+            runner: ubuntu-24.04-arm
+            cache-from: type=gha,scope=build-linux/arm64
+            cache-to: type=gha,mode=max,scope=build-linux/arm64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
@@ -142,11 +139,6 @@ jobs:
           tags: spc-bot:ci
           cache-from: ${{ matrix.cache-from }}
           cache-to: ${{ matrix.cache-to }}
-      - name: Rotate local build cache (ARM64 only)
-        if: matrix.platform == 'linux/arm64'
-        run: |
-          rm -rf /mnt/storage/actions-runner/.buildx-cache/spc-bot
-          mv /mnt/storage/actions-runner/.buildx-cache/spc-bot-new /mnt/storage/actions-runner/.buildx-cache/spc-bot
       - name: Smoke test — image imports main.py
         env:
           DISCORD_TOKEN: ci-smoke-token

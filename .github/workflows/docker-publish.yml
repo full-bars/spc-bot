@@ -19,9 +19,9 @@ jobs:
             cache-from: type=gha,scope=build-linux/amd64
             cache-to: type=gha,mode=max,scope=build-linux/amd64
           - platform: linux/arm64
-            runner: [self-hosted, Linux, ARM64]
-            cache-from: type=local,src=/mnt/storage/actions-runner/.buildx-cache/spc-bot
-            cache-to: type=local,dest=/mnt/storage/actions-runner/.buildx-cache/spc-bot-new,mode=max
+            runner: ubuntu-24.04-arm
+            cache-from: type=gha,scope=build-linux/arm64
+            cache-to: type=gha,mode=max,scope=build-linux/arm64
     runs-on: ${{ matrix.runner }}
     permissions:
       packages: write
@@ -55,18 +55,8 @@ jobs:
           cache-from: ${{ matrix.cache-from }}
           cache-to: ${{ matrix.cache-to }}
 
-      - name: Rotate local build cache (ARM64 only)
-        if: matrix.platform == 'linux/arm64'
-        run: |
-          rm -rf /mnt/storage/actions-runner/.buildx-cache/spc-bot
-          mv /mnt/storage/actions-runner/.buildx-cache/spc-bot-new /mnt/storage/actions-runner/.buildx-cache/spc-bot
-
       - name: Export digest
         run: |
-          # Clear the dir first: the self-hosted arm64 runner's /tmp persists
-          # between jobs, so stale digest files from previous runs accumulate
-          # and pollute the artifact (verified 2026-08-15: 48 files for a
-          # 2-platform build). Each run must upload ONLY its own digests.
           rm -rf /tmp/digests
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
