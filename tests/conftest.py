@@ -17,6 +17,7 @@ Philosophy
 """
 
 import asyncio
+import logging
 import os
 import sys
 import tempfile
@@ -43,6 +44,13 @@ os.environ.setdefault("REDIS_URL", "redis://127.0.0.1:1/0")
 # The dev .env carries a live proxy pool — never let it route test traffic.
 os.environ["IEM_PROXY_URLS"] = ""
 os.environ.setdefault("IEM_PROXY_HOSTS", "mesonet.agron.iastate.edu")
+
+
+@pytest.fixture
+def caplog(caplog, monkeypatch):
+    """Capture application logs when the entry point disables propagation."""
+    monkeypatch.setattr(logging.getLogger("spc_bot"), "propagate", True)
+    return caplog
 
 
 # ── Autouse fixtures ─────────────────────────────────────────────────────────
