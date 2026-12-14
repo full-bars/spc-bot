@@ -369,7 +369,7 @@ class VADFile(Mapping):
             - r_e
         )
 
-        order = np.argsort(data["altitude"])
+        order = np.argsort(data["altitude"], kind="stable")
         for key, val in data.items():
             data[key] = val[order]
         return data
