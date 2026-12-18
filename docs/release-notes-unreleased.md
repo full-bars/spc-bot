@@ -7,7 +7,13 @@ This release updates the SPC Day 4-8 source for the twice-daily SWOD48 issuances
 
 🌤️ **Features & Capabilities**
 - **SPC Day 4-8 source moved. Twice-daily issuances are supported.** SWOD48 moved from `/products/exper/day4-8/` to `/products/outlook/`. The aggregate graphic is `day48prob.gif`. The latest text page is `day48otlk.html`. SPC issues Day 4-8 at `0900 UTC` (daylight saving time), `1000 UTC` (standard time) and `2130 UTC` (daily). The 30-minute `auto_post_spc48` poll and content-hash deduplication catch both issuances. No duplicate posts occur.
+
+> [!IMPORTANT]
+> SPC moved SWOD48 to `/products/outlook/`. Older builds read the previous path and miss the new issuances.
 - **The Gemini fallback model is configurable.** `GEMINI_MODEL` sets the first model. `GEMINI_FALLBACK_MODEL` sets a second model. The bot tries the second model when the first returns no usable result. Each model has its own circuit-breaker scope.
+
+> [!TIP]
+> `GEMINI_FALLBACK_MODEL` is empty by default. Nothing changes until it is set.
 
 🌪️ **Hodographs**
 - **Wind profiles and storm motion are improved.** Repeated wind-profile heights are handled. Equal heights keep a stable order. Surface-based storm motion availability is fixed.
@@ -18,6 +24,9 @@ This release updates the SPC Day 4-8 source for the twice-daily SWOD48 issuances
 - **A failed update no longer hides a live warning from its cancellation.** A failed update releases only the product claim. The warning stays active until its end state arrives.
 - **Cancellation handling is safer.** Each cancellation is claimed once. Failed sends are retried on later polls. `CAN`, `EXP` and disappeared warnings cannot double-post. Each warning has its own retry budget. Discord outages and unavailable guilds stay retryable. Cases that can never post are concluded.
 - **Cancellation retries are bounded.** The limit is 30 attempts (about 15 minutes at 30 s polling). After that, the bot logs an error and the original warning stays visible. A warning that reappears gets a new budget.
+
+> [!IMPORTANT]
+> The old budget was 5 attempts (about 2.5 minutes). The new budget is 30 attempts, so a retried cancellation can take up to 15 minutes to give up.
 - **Canadian products no longer waste retries on images that cannot exist.** IEM cannot plot these offices, so they are skipped. HTTP 400 is final. HTTP 404 stays retryable, because the map can still be in generation. Warning text is not delayed by image generation.
 - **The outlook version cache is pruned daily.** `cache/outlook_versions` is pruned at 48 hours. The newest version of each product is always kept. The scan runs off the event loop and continues after per-file errors.
 
