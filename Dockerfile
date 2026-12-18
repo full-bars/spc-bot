@@ -72,7 +72,9 @@ WORKDIR /app
 
 # Install dependencies from wheels built in builder stage
 COPY --from=builder /build/wheels /wheels
-RUN pip install --no-cache-dir /wheels/* \
+# Upgrade pip first: its vendored msgpack 1.1.2 triggers CVE-2026-114613 (fixed in 1.2.3).
+RUN pip install --no-cache-dir --upgrade pip \
+    && pip install --no-cache-dir /wheels/* \
     && rm -rf /wheels
 
 # Copy application code
