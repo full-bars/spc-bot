@@ -8,6 +8,9 @@ This release updates SPC Day 4-8 sourcing for the December 1, 2026 SPC change to
 - **SPC Day 4-8 source moved and twice-daily issuances are supported.** SWOD48 moved from `/products/exper/day4-8/` to `/products/outlook/`; aggregate graphic `day48prob.gif`; latest text page `day48otlk.html`. SPC issues Day 4-8 at `0900 UTC` during daylight saving time, `1000 UTC` during standard time, and `2130 UTC` daily. The `auto_post_spc48` 30-minute poll plus content-hash deduplication catches both issuances without duplicate posts.
 - **Gemini fallback model is configurable.** `GEMINI_MODEL` names the first Gemini model; `GEMINI_FALLBACK_MODEL` names a second model tried if the first returns no usable result. Each model has its own circuit-breaker scope.
 
+🌪️ **Hodographs**
+- **Improved hodograph wind profiles and storm motion.** Repeated wind-profile heights are handled with stable ordering for equal heights, and surface-based storm motion availability is fixed.
+
 ☔ **Fixes & Patches**
 - **Truncated PNG and JPEG images are rejected instead of posted.** Mid-write outlook PNGs (such as 16 KiB partial files from SPC) previously passed validation because only GIF `0x3B` trailers were checked, and HTTP `ETag`/`Last-Modified` validators were cached before validation ran. Both Python (`is_placeholder_image`) and Rust (`validate_image_cache_batch`) now verify the PNG `IEND` trailer and JPEG `0xFFD9` EOI marker, and validators are only stored after validation succeeds so partial files are retried on the next poll.
 - **A failed send no longer silences a warning.** Product claims are released whenever no message is returned, while claims are kept when the message was sent but later bookkeeping failed.
@@ -18,8 +21,8 @@ This release updates SPC Day 4-8 sourcing for the December 1, 2026 SPC change to
 - **Outlook version cache is pruned daily.** `cache/outlook_versions` prunes at 48 hours, keeps newest versions, scans off-loop, and continues after per-file errors.
 
 ☁️ **Chores & Maintenance**
-- Dependencies updated: `pyo3` 0.30.1, `rstar` 0.14.0, `rustls` 0.23.46, `pydantic` >=2.14.3, `aiohttp` 3.14.5, `pytz` 2026.6, `tenacity` >=9.2.1, `pytest` >=9.2.0, `pytest-asyncio` >=1.4.1.post1, `fakeredis[lua]` >=2.40.0, `mypy` >=2.4.1, `ruff` >=0.17.4, `python:3.13-slim-trixie` digest refreshed. Dev dependency floors updated for `ruff`, `mypy`, `fakeredis`, `pytest`, `pytest-asyncio`, `pydantic`, `pytz`, `tenacity`.
-- CI Dependabot keeps Python base image on 3.13; accepts digest/patch updates only.
+- Dependencies updated: `pyo3` 0.30.1, `rstar` 0.14.0, `rustls` 0.23.46, `pydantic` >=2.14.3, `aiohttp` 3.14.5, `pytz` 2026.6, `tenacity` >=9.2.1, `pytest` >=9.2.0, `pytest-asyncio` >=1.4.1.post1, `fakeredis[lua]` >=2.41.0, `mypy` >=2.4.1, `ruff` >=0.17.7, `sounderpy` >=3.3.0, cargo minor/patch group, `python:3.13-slim-trixie` digest refreshed. Dev dependency floors updated for `ruff`, `mypy`, `fakeredis`, `pytest`, `pytest-asyncio`, `pydantic`, `pytz`, `tenacity`.
+- CI: ARM64 docker builds moved from the self-hosted runner to GitHub-hosted `ubuntu-24.04-arm`.\n- CI Dependabot keeps Python base image on 3.13; accepts digest/patch updates only.
 - Docs updated: SPC Day 4-8 schedule/source/archive, contributor auto-posting notes, Gemini environment examples, `CHANGELOG.md`.
 
 --------
@@ -42,5 +45,8 @@ This release updates SPC Day 4-8 sourcing for the December 1, 2026 SPC change to
 • **Ruff requirement update** by @app/dependabot in https://github.com/full-bars/spc-bot/pull/721
 • **pyo3, rstar, pydantic, pytest, pytest-asyncio updates** by @full-bars in https://github.com/full-bars/spc-bot/pull/722
 • **Ruff requirement update** by @app/dependabot in https://github.com/full-bars/spc-bot/pull/723
+• **Hodograph wind profile and storm motion improvements** by @full-bars in https://github.com/full-bars/spc-bot/commit/ddd3249
+• **Use GitHub-hosted ARM64 runner** by @full-bars in https://github.com/full-bars/spc-bot/pull/733
+• **Dependabot updates: pytest-asyncio, pydantic, ruff, sounderpy, python digest, cargo group, fakeredis** by @app/dependabot in https://github.com/full-bars/spc-bot/pull/724 #725 #727 #728 #729 #730 #731 #734 #735 #736
 
 **Full Changelog**: https://github.com/full-bars/spc-bot/compare/v5.50.2...HEAD
