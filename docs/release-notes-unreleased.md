@@ -1,8 +1,5 @@
 # v5.51.0: SPC Day 4-8 Twice-Daily & Warning/Image Reliability
 
-> [!NOTE]
-> These are upcoming release notes. No version tag or GitHub release exists yet. The version number is proposed, not approved.
-
 This release updates the SPC Day 4-8 source for the twice-daily SWOD48 issuances. It also improves warning delivery, cancellation handling, image validation, outlook-cache pruning, Gemini model fallback and hodograph wind profiles.
 
 🌤️ **Features & Capabilities**
