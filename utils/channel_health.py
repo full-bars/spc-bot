@@ -86,10 +86,11 @@ async def channel_report(bot) -> list[Destination]:
         if override == "disabled":
             report.append(Destination(label, 0, disabled=True))
             continue
-        channel = bot.get_channel(int(override)) if override else None
-        dest = Destination(label, int(override) if channel else int(default_id), bool(channel))
-        if override and not channel:
-            dest.lost_override = int(override)
+        override_id = int(override) if override else 0
+        channel = bot.get_channel(override_id) if override_id else None
+        dest = Destination(label, override_id if channel else int(str(default_id)), bool(channel))
+        if override_id and not channel:
+            dest.lost_override = override_id
         channel = channel or bot.get_channel(dest.channel_id)
         if channel is None:
             dest.found = False

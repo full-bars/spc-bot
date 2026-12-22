@@ -96,23 +96,13 @@ pub fn parse_vtec<'py>(py: Python<'py>, text: &str) -> PyResult<Option<Bound<'py
 // ── scan_to_ci ──
 
 fn scan_to_ci<'a>(needle: &str, input: &'a str) -> Option<&'a str> {
-    let nlen = needle.len();
-    let needle_lower: String = needle.chars().flat_map(|c| c.to_lowercase()).collect();
-
-    for (byte_pos, _) in input.char_indices() {
-        let slice = &input[byte_pos..];
-        if slice.len() < nlen {
-            break;
-        }
-        let candidate: String = slice[..nlen]
-            .chars()
-            .flat_map(|c| c.to_lowercase())
-            .collect();
-        if candidate == needle_lower {
-            return Some(&input[byte_pos + nlen..]);
-        }
-    }
-    None
+    // The needle is ASCII, so a byte match always ends on a character boundary.
+    let needle = needle.as_bytes();
+    let at = input
+        .as_bytes()
+        .windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))?;
+    Some(&input[at + needle.len()..])
 }
 
 // ── parse_warning_polygon ──
@@ -463,5 +453,16 @@ mod tests {
         assert_eq!(caps.get(1).unwrap().as_str(), "NEW");
         assert_eq!(caps.get(2).unwrap().as_str(), "KOUN");
         assert_eq!(caps.get(3).unwrap().as_str(), "TO");
+    }
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+
+    #[test]
+    fn non_ascii_before_the_polygon_marker_does_not_panic() {
+        assert_eq!(scan_to_ci("lat...lon", "12345678é LAT...LON 1"), Some(" 1"));
+        assert_eq!(scan_to_ci("lat...lon", "é"), None);
     }
 }

@@ -129,3 +129,17 @@ def test_interp_nan_behavior():
     # Out of bounds low
     val_low = spc_rust_core.compute_shear_mag([0.0, 0.0, 0.0], y, x, 0.5)
     assert np.isnan(val_low)
+
+
+def test_no_surface_layers_from_a_profile_that_starts_high():
+    from lib.vad_plotter.params import compute_parameters
+
+    data = {
+        "wind_dir": np.array([200.0] * 8),
+        "wind_spd": np.arange(10.0, 90.0, 10.0),
+        "altitude": np.array([0.8, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.0]),
+    }
+    params = compute_parameters(data, "225/30")
+    assert np.isnan(params["shear_mag_6000m"]) and np.isnan(params["srh_3000m"])
+    data["altitude"] = data["altitude"] - 0.7
+    assert np.isfinite(compute_parameters(data, "225/30")["shear_mag_3000m"])

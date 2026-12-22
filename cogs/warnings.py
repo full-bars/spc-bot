@@ -1133,6 +1133,7 @@ class WarningsCog(commands.Cog):
             timeout=15,
         )
         if status == 304:
+            self.last_api_success = time.time()
             self._backoff.success()
             return
         if not content or status != 200:

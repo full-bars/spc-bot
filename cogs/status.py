@@ -389,7 +389,15 @@ class StatusView(discord.ui.View):
             nwws_line += f" (`{nwws_ping:.0f}ms`)"
         if nwws_queue_depth:
             nwws_line += f" ⚠️ queue: {nwws_queue_depth}"
+        last_product = getattr(nwws_cog, "last_product_at", None)
+        if isinstance(last_product, float):
+            quiet = now.timestamp() - last_product
+            nwws_line += f" · last product {quiet:.0f}s ago" + (" ⚠️" if quiet > 600 else "")
         nwws_line += "\n"
+        api_ok = getattr(self.bot.get_cog("WarningsCog"), "last_api_success", None)
+        if isinstance(api_ok, float):
+            age = now.timestamp() - api_ok
+            nwws_line += f"**NWS API:** read {age:.0f}s ago" + (" ⚠️" if age > 300 else "") + "\n"
         conn_val = (
             f"**Rust Core:** {rust_status}\n"
             + nwws_line

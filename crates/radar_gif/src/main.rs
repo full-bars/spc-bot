@@ -166,6 +166,7 @@ fn main() {
 
     let mut frames: Vec<RgbaImage> = Vec::with_capacity(volumes.len());
     let mut latest_rotation: Option<(chrono::DateTime<chrono::Utc>, Vec<RotationSite>)> = None;
+    let mut latest_velocity: Option<(chrono::DateTime<chrono::Utc>, bool)> = None;
     let mut all_detections: Vec<(chrono::DateTime<chrono::Utc>, RotationSite)> = Vec::new();
     let mut tds_timeline: Vec<TdsScanOut> = Vec::new();
     let is_ptds = is_ptds_product(&args.product);
@@ -175,7 +176,9 @@ fn main() {
         // display moment (e.g. zdr/kdp/phidp) is missing on this particular scan below.
         let rotation_sites = if args.rotation {
             let deduped = dedup_repeated_tilts(volume);
-            let sites = detect_rotation_sites(&deduped);
+            let mut sites = detect_rotation_sites(&deduped);
+            // Only storms the loop shows: a distant cell must not set the peak.
+            sites.retain(|s| (s.ground_range_m / 1000.0) as f32 <= max_range_km);
 
             if let Some(strongest) = sites
                 .iter()
@@ -197,6 +200,8 @@ fn main() {
                                 tds_score: score,
                                 vrot_mps: strongest.vrot_mps,
                                 strength: strength_label(strongest.strength).to_string(),
+                                azimuth_deg: strongest.azimuth_deg,
+                                range_km,
                             });
                         }
                     }
@@ -205,6 +210,13 @@ fn main() {
 
             for site in &sites {
                 all_detections.push((volume.volume_time, *site));
+            }
+            if latest_velocity.is_none_or(|(t, _)| volume.volume_time > t) {
+                let seen = volume
+                    .cuts
+                    .iter()
+                    .any(|c| c.moments.contains_key(&MomentType::Velocity));
+                latest_velocity = Some((volume.volume_time, seen));
             }
             if latest_rotation
                 .as_ref()
@@ -480,6 +492,7 @@ fn main() {
 
             let payload = RotationPayload {
                 volume_time: volume_time.to_rfc3339(),
+                velocity_covered: latest_velocity.is_some_and(|(_, seen)| seen),
                 sites: out,
                 peak_vrot,
                 peak_dv,
@@ -538,6 +551,8 @@ struct RotationPeakOut {
 
 #[derive(Serialize)]
 struct TdsScanOut {
+    azimuth_deg: f32,
+    range_km: f32,
     time: String,
     tds_score: f32,
     vrot_mps: f32,
@@ -547,6 +562,7 @@ struct TdsScanOut {
 #[derive(Serialize)]
 struct RotationPayload {
     volume_time: String,
+    velocity_covered: bool,
     sites: Vec<RotationSiteOut>,
     peak_vrot: Option<RotationPeakOut>,
     peak_dv: Option<RotationPeakOut>,
@@ -580,19 +596,27 @@ fn rotation_marker_style(strength: RotationStrength) -> (Rgba<u8>, i32) {
 fn dedup_repeated_tilts(
     volume: &radar_core::RadarVolume,
 ) -> std::borrow::Cow<'_, radar_core::RadarVolume> {
-    let mut seen = std::collections::HashSet::new();
-    let has_dupes = volume
-        .cuts
-        .iter()
-        .any(|c| !seen.insert((c.elevation_deg * 10.0).round() as i32));
-    if !has_dupes {
+    let bucket = |c: &radar_core::ElevationCut| (c.elevation_deg * 10.0).round() as i32;
+    let has_velocity = |c: &radar_core::ElevationCut| c.moments.contains_key(&MomentType::Velocity);
+    // One cut per elevation: the first with velocity, else the first. Split cuts
+    // send surveillance before Doppler, so "the first" alone drops the velocity.
+    let mut keep: std::collections::HashMap<i32, usize> = std::collections::HashMap::new();
+    for (index, cut) in volume.cuts.iter().enumerate() {
+        let chosen = keep.entry(bucket(cut)).or_insert(index);
+        if !has_velocity(&volume.cuts[*chosen]) && has_velocity(cut) {
+            *chosen = index;
+        }
+    }
+    if keep.len() == volume.cuts.len() {
         return std::borrow::Cow::Borrowed(volume);
     }
-    let mut seen = std::collections::HashSet::new();
     let mut deduped = volume.clone();
-    deduped
-        .cuts
-        .retain(|c| seen.insert((c.elevation_deg * 10.0).round() as i32));
+    let mut index = 0;
+    deduped.cuts.retain(|c| {
+        let kept = keep.get(&bucket(c)) == Some(&index);
+        index += 1;
+        kept
+    });
     std::borrow::Cow::Owned(deduped)
 }
 

@@ -337,6 +337,7 @@ class NWWSCog(commands.Cog):
         self._reconnect_baseline: int = 0
         self._reconnect_check_ts: float = 0.0
         self._transport_stuck_since: Optional[float] = None
+        self.last_product_at: Optional[float] = None
 
     async def cog_load(self):
         if not all([NWWS_USER, NWWS_PASSWORD]):
@@ -420,6 +421,7 @@ class NWWSCog(commands.Cog):
                     break
 
                 messages_drained += 1
+                self.last_product_at = time.time()
 
                 # Reconstruct payload object (adapts Rust dict to existing _process_nwws_message)
                 class RustPayload:

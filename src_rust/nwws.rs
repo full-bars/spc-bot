@@ -205,8 +205,8 @@ pub(crate) async fn nwws_connection_loop(
         // Attempt join_muc
         match join_muc(&user, &password, &server).await {
             Ok(mut client) => {
-                is_connected.store(true, Ordering::Relaxed);
-                eprintln!("[XMPP] Connected successfully, starting message loop");
+                // Joining is not confirmed yet: the first product proves it.
+                eprintln!("[XMPP] Online, waiting for the first product");
                 backoff_ms = 1000; // Reset backoff on success
 
                 // Message loop: receive events from client and process them.
@@ -241,6 +241,7 @@ pub(crate) async fn nwws_connection_loop(
                                         );
 
                                         // Send to channel
+                                        is_connected.store(true, Ordering::Relaxed);
                                         if tx.send(nwws_msg).is_ok() {
                                             messages_filtered.fetch_add(1, Ordering::Relaxed);
                                         } else {
@@ -446,7 +447,9 @@ pub fn nwws_stats<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
 
         dict.set_item("messages_received", msg_received)?;
         dict.set_item("messages_drained", msg_drained)?;
-        dict.set_item("queue_depth", msg_received.saturating_sub(msg_drained))?;
+        // Only products go into the channel; room chatter is received, never queued.
+        let queued = s.messages_filtered.load(Ordering::Relaxed);
+        dict.set_item("queue_depth", queued.saturating_sub(msg_drained))?;
         dict.set_item(
             "messages_filtered",
             s.messages_filtered.load(Ordering::Relaxed),

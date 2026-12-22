@@ -656,8 +656,10 @@ def _format_rotation_field(sidecar_path: Path) -> str:
         )
         for s in sorted(sites, key=lambda s: _ROTATION_RANK_ORDER.get(s["strength"], 9))[:5]:
             lines.append(_format_site_line(s))
+    elif data.get("velocity_covered", True):
+        lines.append("No rotation detected in the most recent frame.")
     else:
-        lines.append("No rotation in the most recent frame.")
+        lines.append("No velocity data in the most recent frame: rotation was not checked.")
 
     # Only show a peak line if it's meaningfully distinct from the current listing
     # (i.e. the strongest rotation in the loop happened on an earlier frame).
@@ -705,8 +707,13 @@ def _format_tds_timeline(scans: list) -> list:
         )
     )
     for s in scans[-8:]:
+        where = ""
+        if "range_km" in s:
+            where = " ({:.0f} km at {:03.0f}°)".format(s["range_km"], s["azimuth_deg"] % 360)
         lines.append(
-            "{} {} — {:.0f}%".format(_tds_marker(s["tds_score"]), _fmt_z(s["time"]), s["tds_score"])
+            "{} {} — {:.0f}%{}".format(
+                _tds_marker(s["tds_score"]), _fmt_z(s["time"]), s["tds_score"], where
+            )
         )
     lines.append(
         "-# ⚠️ PTDS is experimental and unvalidated — a low score does NOT rule out a tornado. "

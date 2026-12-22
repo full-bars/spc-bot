@@ -639,7 +639,9 @@ async def find_matching_tornado(
                 generic |= {"NE", "NW", "SE", "SW", "NNE", "NNW", "SSE", "SSW", "ENE", "ESE"}
                 generic |= {"WNW", "WSW", "MILES", "NORTH", "SOUTH", "EAST", "WEST"}
                 words = {w for w in query_words - generic if not w.isdigit()}
-                if not words & set(re.findall(r"\w+", best_row["location"].upper())):
+                if best_row is None or not words & set(
+                    re.findall(r"\w+", best_row["location"].upper())
+                ):
                     return None
 
             if best_row:

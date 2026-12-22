@@ -56,6 +56,22 @@ def interp(u: np.ndarray, v: np.ndarray, altitude: np.ndarray, hght: float) -> T
     return float(u_hght), float(v_hght)
 
 
+# Highest base (km AGL) a profile may have and still stand for "from the surface".
+_MAX_BASE_KM = 0.35
+# Parameters whose label says they are measured up from the ground.
+_FROM_SURFACE = (
+    'critical',
+    'shear_mag_500m', 'shear_mag_1000m', 'shear_mag_3000m', 'shear_mag_6000m',
+    'srh_500m', 'srh_1000m', 'srh_3000m',
+    'sr_flow_500m', 'sr_flow_1000m', 'sr_flow_3000m',
+)
+
+
+def _covers(data: Dict[str, Any], top_km: float) -> bool:
+    alt = data['altitude']
+    return len(alt) > 0 and alt[-1] >= top_km
+
+
 def _clip_profile(prof: np.ndarray, alt: np.ndarray, clip_alt: float, intrp_prof: float) -> np.ndarray:
     if _rust_available:
         try:
@@ -84,6 +100,8 @@ def compute_shear_mag(data: Dict[str, Any], hght: float) -> float:
             ))
         except Exception as e:
             logger.debug(f"Rust compute_shear_mag failed: {e} — falling back to Python")
+    if not _covers(data, hght):
+        return np.nan
     u, v = vec2comp(data['wind_dir'], data['wind_spd'])
     u_hght, v_hght = interp(u, v, data['altitude'], hght)
     return float(np.hypot(u_hght - u[0], v_hght - v[0]))
@@ -91,7 +109,7 @@ def compute_shear_mag(data: Dict[str, Any], hght: float) -> float:
 
 def compute_srh_py(data: Dict[str, Any], storm_motion: Tuple[float, float], hght: float) -> float:
     u, v = vec2comp(data['wind_dir'], data['wind_spd'])
-    if len(u) < 2 and len(v) < 2:
+    if len(u) < 2 or not _covers(data, hght):
         return np.nan
 
     storm_u, storm_v = vec2comp(*storm_motion)
@@ -133,6 +151,8 @@ def compute_sr_flow(data: Dict[str, Any], storm_motion: Tuple[float, float], hgh
             ))
         except Exception as e:
             logger.debug(f"Rust compute_sr_flow failed: {e} — falling back to Python")
+    if not _covers(data, hght_top):
+        return np.nan
     u, v = vec2comp(data['wind_dir'], data['wind_spd'])
     storm_u, storm_v = vec2comp(*storm_motion)
 
@@ -248,6 +268,8 @@ def compute_crit_angl(data: Dict[str, Any], storm_motion: Tuple[float, float]) -
             logging.getLogger("spc_bot").debug(
                 f"Rust compute_crit_angl failed: {type(e).__name__}: {e} — falling back to Python"
             )
+    if not _covers(data, 0.5):
+        return np.nan
     u, v = vec2comp(data['wind_dir'], data['wind_spd'])
     storm_u, storm_v = vec2comp(*storm_motion)
 
@@ -271,6 +293,16 @@ def _to_list(arr) -> list:
 
 
 def compute_parameters(data: Dict[str, Any], storm_motion: str) -> Dict[str, Any]:
+    params = _compute_parameters(data, storm_motion)
+    alt = data['altitude']
+    if len(alt) > 0 and alt[0] > _MAX_BASE_KM:
+        # No surface wind and a high first gate: "0-1 km" would not mean that.
+        params.update(dict.fromkeys(_FROM_SURFACE, np.nan))
+        params['dtm'] = (np.nan, np.nan)
+    return params
+
+
+def _compute_parameters(data: Dict[str, Any], storm_motion: str) -> Dict[str, Any]:
     # Pre-convert arrays once so Rust functions receive lists without repeated copies.
     if isinstance(data, dict):
         data = {

@@ -208,6 +208,25 @@ fn lift_parcel(
     Some((tp_k, tvp_k))
 }
 
+/// Positive and negative buoyancy areas of one layer, split at a sign change.
+fn layer_areas(bottom: f64, top: f64, dz: f64) -> (f64, f64) {
+    let mean = G * 0.5 * (bottom + top) * dz;
+    if bottom >= 0.0 && top >= 0.0 {
+        return (mean, 0.0);
+    }
+    if bottom <= 0.0 && top <= 0.0 {
+        return (0.0, mean);
+    }
+    let crossing = bottom / (bottom - top);
+    let lower = G * 0.5 * bottom * crossing * dz;
+    let upper = G * 0.5 * top * (1.0 - crossing) * dz;
+    if bottom > 0.0 {
+        (lower, upper)
+    } else {
+        (upper, lower)
+    }
+}
+
 // ── CAPE / CIN ─────────────────────────────────────────────────────────────
 //
 // CAPE = Σ G * (Tv_parcel - Tv_env) / Tv_env * dz  for positive buoyancy
@@ -247,11 +266,10 @@ fn cape_cin(
         if let Some((tdef1, z1)) = prev {
             let dz = z_m[i] - z1;
             if dz >= 0.1 {
-                let lyre = G * 0.5 * (tdef1 + tdef) * dz;
-                if lyre > 0.0 {
-                    totp += lyre;
-                } else if p_hpa[i] > 500.0 {
-                    totn += lyre;
+                let (positive, negative) = layer_areas(tdef1, tdef, dz);
+                totp += positive;
+                if p_hpa[i] > 500.0 {
+                    totn += negative;
                 }
             }
         }
@@ -323,6 +341,9 @@ fn compute_srh_rust(
     }
 
     let h_m = h_km * 1000.0;
+    if z_agl_m[n - 1] < h_m {
+        return None;
+    }
     let mut srh = 0.0f64;
 
     for i in 1..n {
@@ -361,6 +382,9 @@ fn compute_srh_rust(
 fn bulk_shear(u_ms: &[f64], v_ms: &[f64], z_agl_m: &[f64], h_km: f64) -> Option<f64> {
     let h_m = h_km * 1000.0;
     let n = u_ms.len();
+    if n == 0 || z_agl_m[n - 1] < h_m {
+        return None;
+    }
 
     let sfc_u = u_ms[0];
     let sfc_v = v_ms[0];
@@ -398,30 +422,29 @@ fn cape_3km(
     }
     let h_3km_agl = z_m[start_idx] + 3000.0;
     let mut cape = 0.0;
+    let mut prev: Option<(f64, f64)> = None;
 
-    for i in start_idx + 1..n {
-        if z_m[i] > h_3km_agl {
+    for i in start_idx..n {
+        if tvp_k[i].is_nan() || t_env_k[i].is_nan() || td_env_k[i].is_nan() {
+            continue;
+        }
+        let e_env = es(td_env_k[i] - 273.15);
+        let tv_env = virtual_temp(t_env_k[i], mixratio(e_env, p_hpa[i]));
+        let buoyancy = (tvp_k[i] - tv_env) / tv_env;
+
+        if let Some((below, z_below)) = prev {
+            let dz = z_m[i] - z_below;
+            if dz >= 0.1 {
+                // Cut the layer that straddles 3 km at exactly 3 km.
+                let used = dz.min(h_3km_agl - z_below);
+                let top = below + (buoyancy - below) * used / dz;
+                cape += layer_areas(below, top, used).0;
+            }
+        }
+        if z_m[i] >= h_3km_agl {
             break;
         }
-        let tvp = tvp_k[i];
-        if tvp.is_nan() {
-            continue;
-        }
-        let t_env = t_env_k[i];
-        let td_env = td_env_k[i];
-        if t_env.is_nan() || td_env.is_nan() {
-            continue;
-        }
-        let dz = (z_m[i] - z_m[i - 1]).abs();
-        if dz < 0.1 {
-            continue;
-        }
-        let e_env = es(td_env - 273.15);
-        let w_env = mixratio(e_env, p_hpa[i]);
-        let tv_env = virtual_temp(t_env, w_env);
-        if tvp > tv_env {
-            cape += G * (tvp - tv_env) / tv_env * dz;
-        }
+        prev = Some((buoyancy, z_m[i]));
     }
     Some(cape)
 }
@@ -638,4 +661,23 @@ fn lift_ml_parcel(
     let ml_td = 243.5 * l / (17.67 - l) + 273.15;
 
     lift_parcel(p_hpa, t_k, td_k, z_m, ml_t, ml_td, sf_idx)
+}
+
+#[cfg(test)]
+mod layer_tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_that_crosses_zero_keeps_both_areas() {
+        let (positive, negative) = layer_areas(-0.02, 0.02, 1000.0);
+        assert!(positive > 0.0 && (positive + negative).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_short_profile_has_no_deep_shear() {
+        let (u, v, z) = ([0.0, 12.0], [0.0, 0.0], [0.0, 1000.0]);
+        assert!(bulk_shear(&u, &v, &z, 6.0).is_none());
+        assert!(compute_srh_rust(&u, &v, &z, 0.0, 0.0, 3.0).is_none());
+        assert!(bulk_shear(&u, &v, &z, 1.0).is_some());
+    }
 }

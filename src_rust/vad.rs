@@ -350,7 +350,7 @@ pub fn compute_srh(
     storm_spd: f64,
     hght_km: f64,
 ) -> PyResult<f64> {
-    if wind_dir.is_empty() {
+    if wind_dir.is_empty() || !covers(&altitude, hght_km) {
         return Ok(f64::NAN);
     }
 
@@ -505,6 +505,11 @@ pub fn compute_dtm(
     comp2vec(dtm_u, dtm_v)
 }
 
+/// Does the profile reach up to `top_km`?
+fn covers(altitude: &[f64], top_km: f64) -> bool {
+    altitude.last().is_some_and(|&top| top >= top_km)
+}
+
 // ── compute_crit_angl ──
 
 #[pyfunction]
@@ -515,7 +520,7 @@ pub fn compute_crit_angl(
     storm_dir: f64,
     storm_spd: f64,
 ) -> PyResult<f64> {
-    if wind_dir.is_empty() {
+    if wind_dir.is_empty() || !covers(&altitude, 0.5) {
         return Ok(f64::NAN);
     }
 
@@ -583,7 +588,7 @@ pub fn compute_shear_mag(
     altitude: Vec<f64>,
     hght: f64,
 ) -> PyResult<f64> {
-    if wind_dir.is_empty() || altitude.is_empty() {
+    if wind_dir.is_empty() || !covers(&altitude, hght) {
         return Ok(f64::NAN);
     }
 
@@ -619,7 +624,7 @@ pub fn compute_sr_flow(
     hght_bot: f64,
     hght_top: f64,
 ) -> PyResult<f64> {
-    if wind_dir.is_empty() || altitude.is_empty() {
+    if wind_dir.is_empty() || !covers(&altitude, hght_top) {
         return Ok(f64::NAN);
     }
 
