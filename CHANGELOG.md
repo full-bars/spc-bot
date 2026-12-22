@@ -8,6 +8,9 @@ All notable changes to this project will be documented in this file.
 - **Environment Canada statements are readable.** Areas, What, When and details are laid out, capitals are converted to sentence case and the reporting boilerplate is dropped.
 - **`/displaysetup` and `/status` show whether the bot can post.** `/displaysetup` lists every destination with its channel and any missing permission. `/status` has a Posting Channels field. A 5-minute check alerts once when a channel stops working, before a warning needs it, and again when access returns.
 
+### Changed
+- **PTDS on `/radar` was rebuilt and reads as an index, not a percentage.** It now looks for debris first (a patch of high reflectivity and low CC) and then requires a velocity couplet at the same place, in every repeat of the lowest sweep. Before, it scored only the strongest mesocyclone in view, on whichever repeat of that sweep had the lowest recorded angle, up to five minutes off, so the score jumped between storms and missed close-range tornadoes. The embed has its own field with the location, the measured values and how many sweeps agree, and it says when nothing was found or nothing could be checked. The PTDS image shows the debris over dimmed reflectivity. A separate note marks possible debris fallout away from the tornado. It is still experimental: giant hail in a rotating storm can score as a possible match, and most tornadoes never show debris.
+
 ### Fixed
 - **The Rust NWWS feed receives products.** A malformed element from one room member ended the connection on every join. It is now skipped, and the room is joined as a chat client and rejoined after a new session.
 - **Only one NWWS client runs.** Rust is the default. The Python client starts when Rust is quiet for 3 minutes and stops when it recovers, and `/status` shows which one is delivering.

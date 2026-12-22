@@ -9,10 +9,10 @@ import pytest
 from cogs.radar import (
     _bearing_to_compass,
     _fmt_z,
+    _format_debris_field,
     _format_rotation_field,
     _format_site_line,
-    _format_tds_timeline,
-    _tds_marker,
+    _ptds_tier,
 )
 from cogs import recorder
 
@@ -44,14 +44,14 @@ def test_fmt_z():
     assert _fmt_z("garbage") == "garbage"  # passthrough on parse failure
 
 
-# ── TDS markers ─────────────────────────────────────────────────────────────
+# ── PTDS tiers ──────────────────────────────────────────────────────────────
 
 
-def test_tds_marker_thresholds():
-    assert _tds_marker(50) == "🔴"
-    assert _tds_marker(25) == "🟠"
-    assert _tds_marker(10) == "⚪"
-    assert _tds_marker(99) == "🔴"
+def test_ptds_tier_thresholds():
+    assert _ptds_tier(70)[1] == "Strong match"
+    assert _ptds_tier(69.9)[1] == "Possible match"
+    assert _ptds_tier(40)[1] == "Possible match"
+    assert _ptds_tier(39.9)[1] == "No match"
 
 
 # ── Site line formatting ─────────────────────────────────────────────────────
@@ -120,10 +120,6 @@ def test_format_rotation_field_full(tmp_path):
                     "vrot_mps": 50.0,
                 },
                 "peak_dv": {"time": "2026-08-11T20:05:00Z", "gtg_dv_mps": 40.0},
-                "tds_timeline": [
-                    {"time": "2026-08-11T20:10:00Z", "tds_score": 60.0},
-                    {"time": "2026-08-11T20:15:00Z", "tds_score": 30.0},
-                ],
             }
         )
     )
@@ -132,28 +128,86 @@ def test_format_rotation_field_full(tmp_path):
     assert "🌪️ **TVS**" in text
     assert "**Peak this loop:**" in text
     assert "**Peak ΔV:**" in text
-    assert "**PTDS (debris signature) by scan:**" in text
-    assert "Peak: 🔴 60% @ 20:10Z" in text
 
 
-# ── TDS timeline ─────────────────────────────────────────────────────────────
+# ── PTDS field ───────────────────────────────────────────────────────────────
 
 
-def test_format_tds_timeline_empty():
-    assert _format_tds_timeline([]) == []
+def _debris_text(tmp_path, timeline, fallout=None):
+    sidecar = tmp_path / "loop.rotation.json"
+    sidecar.write_text(json.dumps({"tds_timeline": timeline, "debris_fallout": fallout}))
+    text = _format_debris_field(sidecar)
+    assert len(text) <= 1024  # Discord embed field limit
+    return text
 
 
-def test_format_tds_timeline_scans():
-    scans = [
-        {"time": "2026-08-11T20:05:00Z", "tds_score": 10.0},
-        {"time": "2026-08-11T20:10:00Z", "tds_score": 55.0},
-        {"time": "2026-08-11T20:15:00Z", "tds_score": 30.0},
-    ]
-    lines = _format_tds_timeline(scans)
-    assert lines[0] == "**PTDS (debris signature) by scan:**"
-    assert "Peak: 🔴 55% @ 20:10Z" in lines[1]
-    assert any("20:15Z — 30%" in ln for ln in lines)
-    assert any("experimental and unvalidated" in ln for ln in lines)
+def _scan(minute, score, **evidence):
+    return {
+        "time": "2026-08-11T20:{:02d}:00Z".format(minute),
+        "status": "scored",
+        "tds_score": score,
+        "sweeps": 4,
+        "sweeps_reported": 3 if score >= 40 else 0,
+        **evidence,
+    }
+
+
+_EVIDENCE = {
+    "azimuth_deg": 231.0,
+    "range_km": 85.7,
+    "beam_height_km": 1.22,
+    "cc": 0.52,
+    "reflectivity_dbz": 61.0,
+    "zdr_db": 0.9,
+    "delta_v_mps": 43.0,
+    "confirmed": True,
+}
+
+
+def test_debris_field_strong_match(tmp_path):
+    text = _debris_text(tmp_path, [_scan(5, 10.0), _scan(10, 91.6, **_EVIDENCE), _scan(15, 30.0)])
+    assert "**Strong match: 92/100** at 20:10Z · 86 km SW · beam 1.2 km up" in text
+    assert "CC 0.52, 61 dBZ, ZDR +0.9 dB, ΔV 43 m/s" in text
+    assert "Seen in 3 of 12 low-level sweeps" in text
+    assert "20:05Z to 20:15Z: 10 → 92 → 30" in text
+    assert "not a probability" in text
+    assert "%" not in text
+
+
+def test_debris_field_says_when_nothing_was_found(tmp_path):
+    text = _debris_text(tmp_path, [_scan(5, 0.0), _scan(10, 39.0, **_EVIDENCE)])
+    assert "**None found** in 8 low-level sweeps, 20:05Z to 20:10Z" in text
+    assert "does NOT rule out a tornado" in text
+
+
+@pytest.mark.parametrize(
+    ("status", "reason"), [("no_dual_pol", "no dual-pol data"), ("no_velocity", "no velocity data")]
+)
+def test_debris_field_says_when_it_was_not_checked(tmp_path, status, reason):
+    text = _debris_text(tmp_path, [{**_scan(5, 0.0), "status": status}])
+    assert text.startswith("Not checked")
+    assert reason in text
+
+
+def test_debris_field_fallout_is_separate_from_the_score(tmp_path):
+    fallout = {
+        "first_seen": "2026-08-11T20:20:00Z",
+        "last_seen": "2026-08-11T20:40:00Z",
+        "azimuth_deg": 8.0,
+        "range_km": 117.0,
+        "area_km2": 490.0,
+    }
+    timeline = [_scan(m, 100.0, **_EVIDENCE) for m in range(0, 40, 2)]
+    text = _debris_text(tmp_path, timeline, fallout)
+    assert "**Possible debris fallout** 117 km N of the radar, 20:20Z to 20:40Z" in text
+    assert "Not part of the score" in text
+
+
+def test_debris_field_without_evidence_or_sidecar(tmp_path):
+    text = _debris_text(tmp_path, [{"time": "2026-08-11T20:10:00Z", "tds_score": 55.0}])
+    assert "**Possible match: 55/100** at 20:10Z" in text
+    missing = _format_debris_field(tmp_path / "missing.json")
+    assert missing == "No debris signature data available."
 
 
 # ── Recorder mission persistence ─────────────────────────────────────────────

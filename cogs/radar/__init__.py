@@ -397,7 +397,7 @@ class RadarCog(commands.Cog):
             Choice(name="Correlation Coefficient (CC)", value="cc"),
             Choice(name="Differential Phase (PHIDP)", value="phidp"),
             Choice(name="Specific KDP", value="kdp"),
-            Choice(name="PTDS (Probability of Debris Signature)", value="ptds"),
+            Choice(name="PTDS (Tornadic Debris Signature, experimental)", value="ptds"),
         ],
         zoom=[
             Choice(name="Storm-Scale (~75km) — couplets/TDS", value=75.0),
@@ -474,10 +474,14 @@ class RadarCog(commands.Cog):
         else:
             embed.set_footer(text="NEXRAD Level II Archive")
 
+        sidecar = out_path.with_suffix(".rotation.json")
         if show_rotation:
-            rotation_field = _format_rotation_field(out_path.with_suffix(".rotation.json"))
+            embed.add_field(name="Rotation", value=_format_rotation_field(sidecar), inline=False)
+        if show_rotation or product_value in ("tds", "ptds"):
             embed.add_field(
-                name="Rotation & Debris Signature (PTDS)", value=rotation_field, inline=False
+                name="Debris Signature (PTDS, experimental)",
+                value=_format_debris_field(sidecar),
+                inline=False,
             )
 
         file_size_mb = out_path.stat().st_size / (1024 * 1024)
@@ -677,48 +681,115 @@ def _format_rotation_field(sidecar_path: Path) -> str:
                 )
             )
 
-    tds_lines = _format_tds_timeline(data.get("tds_timeline", []))
-    if tds_lines:
-        lines.append("")
-        lines.extend(tds_lines)
-
     return "\n".join(lines)
 
 
-def _tds_marker(score: float) -> str:
-    if score >= 50:
-        return "🔴"
-    if score >= 25:
-        return "🟠"
-    return "⚪"
+# Tiers of the 0-100 PTDS index. It is not a probability: do not word it as one.
+_PTDS_STRONG = 70
+_PTDS_POSSIBLE = 40
+_PTDS_CAUTION = (
+    "-# ⚠️ Experimental index, not a probability. Large hail can trigger it, and only about "
+    "1 in 5 tornado reports shows debris on radar, so a low score does NOT rule out a tornado. "
+    "Follow official NWS warnings."
+)
 
 
-def _format_tds_timeline(scans: list) -> list:
-    """PTDS (probability of tornadic debris signature) sampled at each scan's
-    strongest couplet — reflectivity+CC+ZDR based, independent of the Vrot/ΔV
-    numbers above. Scores are 0-100; shown per-scan so a rising trend is visible."""
-    if not scans:
-        return []
-    peak = max(scans, key=lambda s: s["tds_score"])
-    lines = ["**PTDS (debris signature) by scan:**"]
-    lines.append(
-        "Peak: {} {:.0f}% @ {}".format(
-            _tds_marker(peak["tds_score"]), peak["tds_score"], _fmt_z(peak["time"])
-        )
-    )
-    for s in scans[-8:]:
-        where = ""
-        if "range_km" in s:
-            where = " ({:.0f} km at {:03.0f}°)".format(s["range_km"], s["azimuth_deg"] % 360)
+def _ptds_tier(score: float) -> tuple[str, str]:
+    if score >= _PTDS_STRONG:
+        return "🔵", "Strong match"
+    if score >= _PTDS_POSSIBLE:
+        return "🟠", "Possible match"
+    return "⚪", "No match"
+
+
+def _format_debris_field(sidecar_path: Path) -> str:
+    """Tornadic debris signature (PTDS) summary for the loop."""
+    try:
+        data = json.loads(sidecar_path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning("[RADAR] Failed to read PTDS sidecar {}: {}".format(sidecar_path, e))
+        return "No debris signature data available."
+
+    scans = data.get("tds_timeline", [])
+    scored = [s for s in scans if s.get("status", "scored") == "scored"]
+    if not scored:
+        if any(s["status"] == "no_dual_pol" for s in scans):
+            return "Not checked: this radar sent no dual-pol data (TDWR sites have none)."
+        return "Not checked: no velocity data to compare with yet."
+
+    # On a tie the most recent scan is the useful one.
+    peak = max(reversed(scored), key=lambda s: round(s["tds_score"]))
+    lines = []
+    if peak["tds_score"] >= _PTDS_POSSIBLE:
+        lines.extend(_format_debris_peak(peak, scored))
+    else:
         lines.append(
-            "{} {} — {:.0f}%{}".format(
-                _tds_marker(s["tds_score"]), _fmt_z(s["time"]), s["tds_score"], where
+            "⚪ **None found** in {}, {} to {}.".format(
+                _plural(sum(s.get("sweeps", 1) for s in scored), "low-level sweep"),
+                _fmt_z(scored[0]["time"]),
+                _fmt_z(scored[-1]["time"]),
             )
         )
-    lines.append(
-        "-# ⚠️ PTDS is experimental and unvalidated — a low score does NOT rule out a tornado. "
-        "Use official NWS warnings for safety decisions, not this number."
+
+    fallout = data.get("debris_fallout")
+    if fallout:
+        lines.append(
+            "🍂 **Possible debris fallout** {:.0f} km {} of the radar, {} to {}: light debris may be "
+            "coming down away from the tornado. Not part of the score.".format(
+                fallout["range_km"],
+                _bearing_to_compass(fallout["azimuth_deg"]),
+                _fmt_z(fallout["first_seen"]),
+                _fmt_z(fallout["last_seen"]),
+            )
+        )
+    lines.append(_PTDS_CAUTION)
+    return "\n".join(lines)
+
+
+def _plural(count: int, noun: str) -> str:
+    return "{} {}{}".format(count, noun, "" if count == 1 else "s")
+
+
+def _format_debris_peak(peak: dict, scored: list) -> list[str]:
+    emoji, tier = _ptds_tier(peak["tds_score"])
+    headline = "{} **{}: {:.0f}/100** at {}".format(
+        emoji, tier, peak["tds_score"], _fmt_z(peak["time"])
     )
+    if "range_km" in peak:
+        headline += " · {:.0f} km {}".format(
+            peak["range_km"], _bearing_to_compass(peak["azimuth_deg"])
+        )
+    if "beam_height_km" in peak:
+        headline += " · beam {:.1f} km up".format(peak["beam_height_km"])
+    lines = [headline]
+
+    evidence = []
+    if peak.get("cc") is not None:
+        evidence.append("CC {:.2f}".format(peak["cc"]))
+    if peak.get("reflectivity_dbz") is not None:
+        evidence.append("{:.0f} dBZ".format(peak["reflectivity_dbz"]))
+    if peak.get("zdr_db") is not None:
+        evidence.append("ZDR {:+.1f} dB".format(peak["zdr_db"]))
+    if peak.get("delta_v_mps") is not None:
+        evidence.append("ΔV {:.0f} m/s".format(peak["delta_v_mps"]))
+    if evidence:
+        lines.append("Measured: " + ", ".join(evidence))
+    if "sweeps" in peak:
+        lines.append(
+            "Seen in {} of {}".format(
+                sum(s["sweeps_reported"] for s in scored),
+                _plural(sum(s["sweeps"] for s in scored), "low-level sweep"),
+            )
+        )
+    if len(scored) > 1:
+        recent = scored[-8:]
+        lines.append(
+            "By volume, {} to {}: {}".format(
+                _fmt_z(recent[0]["time"]),
+                _fmt_z(recent[-1]["time"]),
+                " → ".join("{:.0f}".format(s["tds_score"]) for s in recent),
+            )
+        )
     return lines
 
 
