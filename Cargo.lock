@@ -2231,14 +2231,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "product_engine"
-version = "0.35.0"
-source = "git+https://github.com/FahrenheitResearch/bowecho#eea07fc0a032d4de439d0bfe2def9098afd8b5a8"
-dependencies = [
- "radar_core",
-]
-
-[[package]]
 name = "profiling"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2478,7 +2470,6 @@ dependencies = [
  "image",
  "imageproc",
  "nexrad_io",
- "product_engine",
  "quick-xml 0.42.0",
  "radar_core",
  "render2d",

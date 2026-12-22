@@ -1,3 +1,5 @@
+mod ptds;
+
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::path::{Path, PathBuf};
@@ -16,8 +18,8 @@ use imageproc::drawing::{
 };
 use imageproc::rect::Rect;
 use nexrad_io::decode_volume_from_path;
-use product_engine::{derive_product, DerivationConfig, DerivedSweepProduct, RadarBand};
-use radar_core::{ElevationCut, MomentGrid, MomentType, RadarVolume};
+use ptds::{DebrisPatch, SweepDebris, VolumeDebris};
+use radar_core::{MomentType, RadarVolume};
 use render2d::{
     base_tilt_cut, color_family_for_moment, detect_rotation_sites, smooth_moment_grid,
     viewport_rgba_buffer_len, RotationSite, RotationStrength, ViewportMomentCache,
@@ -66,6 +68,9 @@ struct Args {
     /// `<output>.rotation.json` sidecar with the latest frame's detections
     #[arg(long, default_value_t = false)]
     rotation: bool,
+    /// Replay local Level II files instead of downloading the latest volumes
+    #[arg(long, num_args = 1..)]
+    input: Vec<PathBuf>,
 }
 
 fn main() {
@@ -86,20 +91,30 @@ fn main() {
 
     let mut volumes = Vec::new();
 
+    for path in &args.input {
+        match decode_volume_from_path(path) {
+            Ok(vol) => volumes.push(vol),
+            Err(e) => eprintln!("Warning: decode {}: {e}", path.display()),
+        }
+    }
+    let live = args.input.is_empty();
+
     // Try realtime chunks feed first (most recent data)
-    match latest_realtime_level2_volume(&site) {
-        Ok(rt_vol) => match download_realtime_volume(&rt_vol, cache_dir) {
-            Ok(downloaded) => match decode_volume_from_path(&downloaded.path) {
-                Ok(vol) => volumes.push(vol),
-                Err(e) => eprintln!("Warning: decode realtime: {e}"),
+    if live {
+        match latest_realtime_level2_volume(&site) {
+            Ok(rt_vol) => match download_realtime_volume(&rt_vol, cache_dir) {
+                Ok(downloaded) => match decode_volume_from_path(&downloaded.path) {
+                    Ok(vol) => volumes.push(vol),
+                    Err(e) => eprintln!("Warning: decode realtime: {e}"),
+                },
+                Err(e) => eprintln!("Warning: download realtime: {e}"),
             },
-            Err(e) => eprintln!("Warning: download realtime: {e}"),
-        },
-        Err(e) => eprintln!("Warning: no realtime volume for {site}: {e}"),
+            Err(e) => eprintln!("Warning: no realtime volume for {site}: {e}"),
+        }
     }
 
     // Fill remaining frames from archive (oldest first)
-    if volumes.len() < args.frames {
+    if live && volumes.len() < args.frames {
         let needed = args.frames - volumes.len();
         match recent_level2_objects(&site, 3, needed + 2) {
             Ok(objects) => {
@@ -168,10 +183,14 @@ fn main() {
     let mut latest_rotation: Option<(chrono::DateTime<chrono::Utc>, Vec<RotationSite>)> = None;
     let mut latest_velocity: Option<(chrono::DateTime<chrono::Utc>, bool)> = None;
     let mut all_detections: Vec<(chrono::DateTime<chrono::Utc>, RotationSite)> = Vec::new();
-    let mut tds_timeline: Vec<TdsScanOut> = Vec::new();
     let is_ptds = is_ptds_product(&args.product);
-    for volume in &volumes {
-        // Rotation/TDS detection runs off velocity and dual-pol moments independent of
+    let debris = if args.rotation || is_ptds {
+        DebrisLoop::analyze(&volumes, max_range_km)
+    } else {
+        DebrisLoop::default()
+    };
+    for (index, volume) in volumes.iter().enumerate() {
+        // Rotation detection runs off velocity moments independent of
         // the requested *display* product, so it must not be skipped just because that
         // display moment (e.g. zdr/kdp/phidp) is missing on this particular scan below.
         let rotation_sites = if args.rotation {
@@ -179,34 +198,6 @@ fn main() {
             let mut sites = detect_rotation_sites(&deduped);
             // Only storms the loop shows: a distant cell must not set the peak.
             sites.retain(|s| (s.ground_range_m / 1000.0) as f32 <= max_range_km);
-
-            if let Some(strongest) = sites
-                .iter()
-                .max_by(|a, b| a.vrot_mps.total_cmp(&b.vrot_mps))
-            {
-                if let Some((tds_cut_index, tds_grid)) = tds_score_grid(volume) {
-                    if let Some(tds_cut) = volume.cuts.get(tds_cut_index) {
-                        let range_km = (strongest.ground_range_m / 1000.0) as f32;
-                        if let Some(score) = sample_grid_max_near(
-                            tds_cut,
-                            &tds_grid,
-                            strongest.azimuth_deg,
-                            range_km,
-                            5.0,
-                            2.0,
-                        ) {
-                            tds_timeline.push(TdsScanOut {
-                                time: volume.volume_time.to_rfc3339(),
-                                tds_score: score,
-                                vrot_mps: strongest.vrot_mps,
-                                strength: strength_label(strongest.strength).to_string(),
-                                azimuth_deg: strongest.azimuth_deg,
-                                range_km,
-                            });
-                        }
-                    }
-                }
-            }
 
             for site in &sites {
                 all_detections.push((volume.volume_time, *site));
@@ -230,10 +221,15 @@ fn main() {
             None
         };
 
-        let cache = match build_moment_cache(volume, is_ptds, &moment, &color_tables) {
+        let shown_sweep = if is_ptds {
+            debris.best_sweep(index)
+        } else {
+            None
+        };
+        let cache = match build_moment_cache(volume, shown_sweep, &moment, &color_tables) {
             Some(c) => c,
             None => {
-                eprintln!("  Skipping volume: product unavailable (rotation/TDS detection above still recorded)");
+                eprintln!("  Skipping volume: product unavailable (rotation detection above still recorded)");
                 continue;
             }
         };
@@ -398,8 +394,12 @@ fn main() {
         // Overlay radar
         for (px, py, pixel) in radar_img.enumerate_pixels() {
             if pixel[3] > 10 {
-                img.put_pixel(px, py, *pixel);
+                let shade = if is_ptds { dim(*pixel) } else { *pixel };
+                img.put_pixel(px, py, shade);
             }
+        }
+        if let Some(sweep) = shown_sweep {
+            overlay_debris(&mut img, volume, sweep, viewport_options, &color_tables);
         }
 
         // Rotation / mesocyclone-TVS markers. `detect_rotation_sites` can return many weak
@@ -446,13 +446,28 @@ fn main() {
             }
         }
 
+        if let Some(sweep) = shown_sweep {
+            for patch in sweep
+                .patches
+                .iter()
+                .filter(|p| p.score >= ptds::REPORT_SCORE)
+            {
+                let (east, north) = patch.position_km();
+                let px = cx + radius_px * east / max_range_km;
+                let py = cy - radius_px * north / max_range_km;
+                draw_debris_marker(&mut img, px, py, patch.score, &font);
+            }
+        }
+
         // Timestamp + site + product (with a backing panel so it stays legible over echoes)
         draw_filled_rect_mut(&mut img, Rect::at(0, 0).of_size(160, 78), LABEL_BG);
-        let time_label = format!("{}Z", volume.volume_time.format("%H:%M"));
+        // Low sweeps repeat within a volume, so show when the one on screen was scanned.
+        let shown_time = shown_sweep.map_or(volume.volume_time, |sweep| sweep.time);
+        let time_label = format!("{}Z", shown_time.format("%H:%M"));
         draw_text_mut(&mut img, LABEL, 14, 14, title_scale, &font, &time_label);
         draw_text_mut(&mut img, COMPASS, 14, 36, label_scale, &font, &site);
         let product_label = if is_ptds {
-            "PTDS".to_string()
+            "PTDS (experimental)".to_string()
         } else {
             args.product.clone()
         };
@@ -471,8 +486,10 @@ fn main() {
 
     // Write rotation sidecar BEFORE the empty-frames exit so detections
     // are preserved even when no displayable moment exists.
-    if args.rotation {
-        if let Some((volume_time, sites)) = latest_rotation {
+    if args.rotation || is_ptds {
+        let latest =
+            latest_rotation.or_else(|| volumes.last().map(|v| (v.volume_time, Vec::new())));
+        if let Some((volume_time, sites)) = latest {
             let out: Vec<RotationSiteOut> = sites.iter().map(rotation_site_out).collect();
 
             let peak_vrot = all_detections
@@ -496,7 +513,8 @@ fn main() {
                 sites: out,
                 peak_vrot,
                 peak_dv,
-                tds_timeline,
+                tds_timeline: debris.timeline(&volumes),
+                debris_fallout: debris.fallout(),
             };
             let sidecar = args.output.with_extension("rotation.json");
             if let Ok(json) = serde_json::to_string_pretty(&payload) {
@@ -549,14 +567,143 @@ struct RotationPeakOut {
     site: RotationSiteOut,
 }
 
+/// Best debris candidate of one volume. `tds_score` is an index, not a probability.
 #[derive(Serialize)]
 struct TdsScanOut {
+    /// When the sweep behind the score was scanned.
+    time: String,
+    /// "scored", "no_dual_pol" or "no_velocity".
+    status: &'static str,
+    tds_score: f32,
+    /// Low-level sweeps searched, and how many reached the report score.
+    sweeps: usize,
+    sweeps_reported: usize,
+    #[serde(flatten)]
+    evidence: Option<TdsEvidenceOut>,
+}
+
+#[derive(Serialize)]
+struct TdsEvidenceOut {
     azimuth_deg: f32,
     range_km: f32,
-    time: String,
-    tds_score: f32,
-    vrot_mps: f32,
-    strength: String,
+    beam_height_km: f32,
+    cc: f32,
+    reflectivity_dbz: f32,
+    zdr_db: Option<f32>,
+    delta_v_mps: Option<f32>,
+    confirmed: bool,
+}
+
+impl From<&DebrisPatch> for TdsEvidenceOut {
+    fn from(patch: &DebrisPatch) -> Self {
+        Self {
+            azimuth_deg: patch.azimuth_deg,
+            range_km: patch.range_km,
+            beam_height_km: patch.beam_height_km,
+            cc: patch.cc,
+            reflectivity_dbz: patch.reflectivity_dbz,
+            zdr_db: patch.zdr_db,
+            delta_v_mps: patch.couplet.map(|couplet| couplet.delta_v_mps),
+            confirmed: patch.confirmed,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct DebrisFalloutOut {
+    first_seen: String,
+    last_seen: String,
+    azimuth_deg: f32,
+    range_km: f32,
+    area_km2: f32,
+}
+
+/// Debris search results for every volume in the loop.
+#[derive(Default)]
+struct DebrisLoop {
+    /// All low-level sweeps in time order.
+    sweeps: Vec<SweepDebris>,
+    /// Per volume: status, and its range in `sweeps`.
+    volumes: Vec<(&'static str, std::ops::Range<usize>)>,
+}
+
+impl DebrisLoop {
+    fn analyze(volumes: &[RadarVolume], max_range_km: f32) -> Self {
+        let results: Vec<VolumeDebris> = std::thread::scope(|scope| {
+            let workers: Vec<_> = volumes
+                .iter()
+                .map(|volume| scope.spawn(move || ptds::analyze_volume(volume)))
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().expect("debris analysis panicked"))
+                .collect()
+        });
+        let mut debris = Self::default();
+        for result in results {
+            let start = debris.sweeps.len();
+            let status = match result {
+                VolumeDebris::Scored(sweeps) => {
+                    debris.sweeps.extend(sweeps);
+                    "scored"
+                }
+                VolumeDebris::NoDualPol => "no_dual_pol",
+                VolumeDebris::NoVelocity => "no_velocity",
+            };
+            debris.volumes.push((status, start..debris.sweeps.len()));
+        }
+        // Only what the loop shows: a distant storm must not set the score.
+        for sweep in &mut debris.sweeps {
+            sweep.patches.retain(|p| p.range_km <= max_range_km);
+            sweep.plumes.retain(|p| p.range_km <= max_range_km);
+        }
+        ptds::link_sweeps(&mut debris.sweeps);
+        debris
+    }
+
+    /// The volume's sweep with the highest score, or its last sweep if none scored.
+    fn best_sweep(&self, volume: usize) -> Option<&SweepDebris> {
+        let (_, range) = self.volumes.get(volume)?;
+        self.sweeps[range.clone()]
+            .iter()
+            .max_by(|a, b| a.score().total_cmp(&b.score()))
+    }
+
+    fn timeline(&self, volumes: &[RadarVolume]) -> Vec<TdsScanOut> {
+        self.volumes
+            .iter()
+            .zip(volumes)
+            .enumerate()
+            .map(|(index, ((status, range), volume))| {
+                let best = self.best_sweep(index);
+                let patch = best
+                    .and_then(|sweep| sweep.patches.first())
+                    .filter(|patch| patch.score > 0.0);
+                TdsScanOut {
+                    time: best.map_or(volume.volume_time, |s| s.time).to_rfc3339(),
+                    status,
+                    tds_score: patch.map_or(0.0, |p| p.score),
+                    sweeps: range.len(),
+                    sweeps_reported: self.sweeps[range.clone()]
+                        .iter()
+                        .filter(|sweep| sweep.score() >= ptds::REPORT_SCORE)
+                        .count(),
+                    evidence: patch.map(TdsEvidenceOut::from),
+                }
+            })
+            .collect()
+    }
+
+    fn fallout(&self) -> Option<DebrisFalloutOut> {
+        let fallout = ptds::find_fallout(&self.sweeps)?;
+        Some(DebrisFalloutOut {
+            first_seen: fallout.first_seen.to_rfc3339(),
+            last_seen: fallout.last_seen.to_rfc3339(),
+            azimuth_deg: fallout.plume.azimuth_deg,
+            range_km: fallout.plume.range_km,
+            area_km2: fallout.plume.area_km2,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -567,6 +714,8 @@ struct RotationPayload {
     peak_vrot: Option<RotationPeakOut>,
     peak_dv: Option<RotationPeakOut>,
     tds_timeline: Vec<TdsScanOut>,
+    /// Possible debris falling out away from the tornado; never part of the score.
+    debris_fallout: Option<DebrisFalloutOut>,
 }
 
 fn strength_label(strength: RotationStrength) -> &'static str {
@@ -1124,8 +1273,7 @@ fn parse_moment(name: &str) -> MomentType {
         "cc" | "rhohv" => MomentType::CorrelationCoefficient,
         "phidp" => MomentType::DifferentialPhase,
         "kdp" => MomentType::SpecificDifferentialPhase,
-        // PTDS isn't a native moment on the volume — build_moment_cache branches on
-        // is_ptds_product and derives it separately, this is just an unused placeholder.
+        // PTDS isn't a native moment: it is drawn over the sweep's reflectivity.
         "tds" | "ptds" => MomentType::Reflectivity,
         _ => {
             eprintln!("Unknown product '{name}', using reflectivity");
@@ -1138,108 +1286,97 @@ fn is_ptds_product(product: &str) -> bool {
     matches!(product.to_lowercase().as_str(), "tds" | "ptds")
 }
 
-/// TDS (tornadic debris signature) confidence: BowEcho's `product_engine` combines
-/// reflectivity + CC dropout + ZDR into a single 0-100 score on the lowest reflectivity
-/// tilt. Velocity/rotation isn't part of this score directly — that's folded in
-/// separately by sampling this grid at each detected rotation site's position.
-/// The lowest-elevation *reflectivity-only surveillance* cut (what `base_tilt_cut`
-/// picks for MomentType::Reflectivity) often lacks CC/ZDR — those ride on a separate
-/// Doppler cut at the same elevation. TDS needs REF+CC(+ZDR) together on one cut, so
-/// pick the lowest-elevation cut that actually carries both.
-fn lowest_dual_pol_cut(volume: &RadarVolume) -> Option<usize> {
-    volume
-        .cuts
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
-            c.moments.contains_key(&MomentType::Reflectivity)
-                && c.moments.contains_key(&MomentType::CorrelationCoefficient)
-        })
-        .min_by(|a, b| a.1.elevation_deg.total_cmp(&b.1.elevation_deg))
-        .map(|(i, _)| i)
-}
-
-fn tds_score_grid(volume: &RadarVolume) -> Option<(usize, MomentGrid)> {
-    let cut_index = lowest_dual_pol_cut(volume)?;
-    let cut = volume.cuts.get(cut_index)?;
-    let config =
-        DerivationConfig::with_products(RadarBand::S, [DerivedSweepProduct::TdsConfidence]);
-    let grid = derive_product(cut, DerivedSweepProduct::TdsConfidence, &config)?;
-    Some((cut_index, grid))
-}
-
+/// `ptds_sweep` draws the reflectivity of that sweep, the one its debris was found on.
 fn build_moment_cache(
     volume: &RadarVolume,
-    is_ptds: bool,
+    ptds_sweep: Option<&SweepDebris>,
     moment: &MomentType,
     color_tables: &ColorTableSet,
 ) -> Option<ViewportMomentCache> {
-    if is_ptds {
-        let (cut_index, grid) = tds_score_grid(volume)?;
-        ViewportMomentCache::new_derived(
-            volume,
-            cut_index,
-            grid,
-            ColorTableFamily::Probability,
-            color_tables,
-        )
-        .ok()
+    let cut_index = match ptds_sweep {
+        Some(sweep) => sweep.cut_index,
+        None => base_tilt_cut(volume, moment).unwrap_or(0),
+    };
+    let cut = volume.cuts.get(cut_index)?;
+    let grid = cut.moments.get(moment)?;
+    let smoothed = smooth_moment_grid(grid);
+    let family = color_family_for_moment(moment);
+    ViewportMomentCache::new_derived(volume, cut_index, smoothed, family, color_tables).ok()
+}
+
+/// Grey, darkened echo, so the debris colours stand out over it.
+fn dim(pixel: Rgba<u8>) -> Rgba<u8> {
+    let [r, g, b, a] = pixel.0.map(f32::from);
+    let grey = 0.3 * r + 0.59 * g + 0.11 * b;
+    let shade = |channel: f32| (18.0 + 0.45 * (0.7 * grey + 0.3 * channel)) as u8;
+    Rgba([shade(r), shade(g), shade(b), a as u8])
+}
+
+fn debris_color(score: f32) -> Rgba<u8> {
+    if score >= 70.0 {
+        Rgba([60, 235, 255, 255])
     } else {
-        let cut_index = base_tilt_cut(volume, moment).unwrap_or(0);
-        let cut = volume.cuts.get(cut_index)?;
-        let grid = cut.moments.get(moment)?;
-        let smoothed = smooth_moment_grid(grid);
-        let family = color_family_for_moment(moment);
-        ViewportMomentCache::new_derived(volume, cut_index, smoothed, family, color_tables).ok()
+        Rgba([255, 175, 50, 255])
     }
 }
 
-fn angular_diff(a: f32, b: f32) -> f32 {
-    let d = (a - b).abs() % 360.0;
-    d.min(360.0 - d)
-}
-
-/// Sample a MomentGrid's value at the nearest radial/gate to a given azimuth+range.
-/// Debris balls and the couplet's exact flagged gate rarely land on the same pixel —
-/// search a small azimuth/range window around the site and take the max, rather than
-/// sampling one nearest gate (which reliably undershoots true colocated TDS score).
-fn sample_grid_max_near(
-    cut: &ElevationCut,
-    grid: &MomentGrid,
-    azimuth_deg: f32,
-    range_km: f32,
-    az_window_deg: f32,
-    range_window_km: f32,
-) -> Option<f32> {
-    let target_range_m = range_km * 1000.0;
-    let range_window_m = range_window_km * 1000.0;
-    let gate_spacing = grid.gate_range.gate_spacing_m as f32;
-    let first_gate = grid.gate_range.first_gate_m as f32;
-    let gate_lo = (((target_range_m - range_window_m - first_gate) / gate_spacing)
-        .floor()
-        .max(0.0)) as usize;
-    let gate_hi = (((target_range_m + range_window_m - first_gate) / gate_spacing)
-        .ceil()
-        .max(0.0)) as usize;
-    let gate_hi = gate_hi.min(grid.gate_range.gate_count.saturating_sub(1));
-
-    let mut best: Option<f32> = None;
-    for (row, &radial_idx) in grid.radial_indices.iter().enumerate() {
-        let Some(radial) = cut.radials.get(radial_idx) else {
-            continue;
-        };
-        if angular_diff(radial.azimuth_deg, azimuth_deg) > az_window_deg {
+/// Colour the gates of every reported debris patch.
+fn overlay_debris(
+    img: &mut RgbaImage,
+    volume: &RadarVolume,
+    sweep: &SweepDebris,
+    options: ViewportRasterOptions,
+    color_tables: &ColorTableSet,
+) {
+    for patch in sweep
+        .patches
+        .iter()
+        .filter(|p| p.score >= ptds::REPORT_SCORE)
+    {
+        let mut pixels = vec![0u8; viewport_rgba_buffer_len(options)];
+        let rendered = volume
+            .cuts
+            .get(sweep.cut_index)
+            .and_then(|cut| ptds::patch_grid(cut, patch))
+            .and_then(|grid| {
+                ViewportMomentCache::new_derived(
+                    volume,
+                    sweep.cut_index,
+                    grid,
+                    ColorTableFamily::Probability,
+                    color_tables,
+                )
+                .ok()
+            })
+            .and_then(|cache| {
+                cache
+                    .render_moment_rgba_into(volume, options, &mut pixels)
+                    .ok()
+            });
+        if rendered.is_none() {
             continue;
         }
-        for gate in gate_lo..=gate_hi {
-            if let Some(v) = grid.scaled_value(row, gate) {
-                if v.is_finite() {
-                    best = Some(best.map_or(v, |b| b.max(v)));
-                }
+        let color = debris_color(patch.score);
+        for (target, source) in img.pixels_mut().zip(pixels.as_chunks::<4>().0) {
+            if source[3] > 10 {
+                *target = color;
             }
         }
     }
-    best
+}
+
+/// Ring and score label around a debris patch.
+fn draw_debris_marker(img: &mut RgbaImage, px: f32, py: f32, score: f32, font: &FontRef) {
+    const RADIUS: i32 = 20;
+    let color = debris_color(score);
+    for radius in [RADIUS, RADIUS + 1] {
+        draw_hollow_circle_mut(img, (px as i32, py as i32), radius, color);
+    }
+    let label = format!("PTDS {score:.0}");
+    // Below the ring: rotation labels sit to its right.
+    let (x, y) = (px as i32 - 28, py as i32 + RADIUS + 5);
+    draw_filled_rect_mut(img, Rect::at(x - 3, y - 1).of_size(60, 16), LABEL_BG);
+    draw_text_mut(img, color, x, y, PxScale::from(12.0), font, &label);
 }
 
 fn encode_gif(frames: &[RgbaImage], path: &Path, delay_cs: u16) {
