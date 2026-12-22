@@ -1083,13 +1083,13 @@ class TropicalTrackerCog(commands.Cog, name="TropicalTracker"):
                     info = active.get(storm_id)
                     if info is None:
                         if self._should_announce_dissipation(storm_id, verdicts):
-                            await self._post_dissipation_notice(channel, storm_id)
-                            await remove_tracked_storm(channel_id, storm_id)
+                            if await self._post_dissipation_notice(channel, storm_id):
+                                await remove_tracked_storm(channel_id, storm_id)
                         continue
                     self._dissipation_misses.pop(storm_id, None)
                     if is_post_tropical(info):
-                        await self._post_posttropical_notice(channel, storm_id, info)
-                        await remove_tracked_storm(channel_id, storm_id)
+                        if await self._post_posttropical_notice(channel, storm_id, info):
+                            await remove_tracked_storm(channel_id, storm_id)
                         continue
                     record = records.get(storm_id) or {}
                     sat_product = record.get("sat_product") or DEFAULT_SATELLITE_PRODUCT
@@ -1280,6 +1280,11 @@ class TropicalTrackerCog(commands.Cog, name="TropicalTracker"):
             return
         if product_id and record.get("last_product_id") == product_id:
             return
+        # Product ids start with their issue time, so a replayed older one sorts first.
+        last_id = record.get("last_product_id") or ""
+        if product_id and product_id[:12].isdigit() and last_id[:12].isdigit():
+            if product_id[:12] < last_id[:12]:
+                return
         if not product_id and not self._page_gate_passed(record):
             return
 
@@ -1592,7 +1597,7 @@ class TropicalTrackerCog(commands.Cog, name="TropicalTracker"):
 
     async def _post_dissipation_notice(
         self, channel: discord.abc.Messageable, storm_id: str
-    ) -> None:
+    ) -> bool:
         misses = self._dissipation_misses.get(storm_id, DISSIPATION_MIN_MISSES)
         logger.warning(
             f"Tracker: posting dissipation notice for {storm_id} "
@@ -1608,11 +1613,14 @@ class TropicalTrackerCog(commands.Cog, name="TropicalTracker"):
             timestamp=datetime.now(timezone.utc),
         )
         embed.set_footer(text="Tropical Tracker")
-        await safe_send(channel, context=f"tracker dissipation notice for {storm_id}", embed=embed)
+        message = await safe_send(
+            channel, context=f"tracker dissipation notice for {storm_id}", embed=embed
+        )
+        return message is not None
 
     async def _post_posttropical_notice(
         self, channel: discord.abc.Messageable, storm_id: str, info: dict
-    ) -> None:
+    ) -> bool:
         name = info.get("name") or storm_id
         stype = info.get("type") or "post-tropical"
         logger.info(f"Tracker: {storm_id} transitioned to {stype} — stopping tracking")
@@ -1626,9 +1634,10 @@ class TropicalTrackerCog(commands.Cog, name="TropicalTracker"):
             timestamp=datetime.now(timezone.utc),
         )
         embed.set_footer(text="Tropical Tracker")
-        await safe_send(
+        message = await safe_send(
             channel, context=f"tracker post-tropical notice for {storm_id}", embed=embed
         )
+        return message is not None
 
 
 async def setup(bot: commands.Bot):

@@ -602,7 +602,13 @@ async def find_matching_tornado(
     timestamp: float,
     location_query: str,
     window_hours: float = 12.0,
+    vtec_id: Optional[str] = None,
 ) -> Optional[Tuple[str, Optional[str]]]:
+    """Find the stored tornado that a new report belongs to.
+
+    With ``vtec_id`` (a warning looking for its event) the match needs evidence:
+    the same VTEC id, or a place name in common.
+    """
     try:
         async with get_read_events_db() as db:
             window = window_hours * 3600
@@ -624,6 +630,17 @@ async def find_matching_tornado(
                 overlap = len(query_words & set(re.findall(r"\w+", row["location"].upper())))
                 if overlap > best_score:
                     best_score, best_row = overlap, row
+
+            if vtec_id:
+                same = [r for r in rows if r["vtec_id"] == vtec_id]
+                if same:
+                    return same[0]["event_id"], vtec_id
+                generic = {"UNKNOWN", "AREA", "OF", "THE", "NEAR", "COUNTY", "N", "S", "E", "W"}
+                generic |= {"NE", "NW", "SE", "SW", "NNE", "NNW", "SSE", "SSW", "ENE", "ESE"}
+                generic |= {"WNW", "WSW", "MILES", "NORTH", "SOUTH", "EAST", "WEST"}
+                words = {w for w in query_words - generic if not w.isdigit()}
+                if not words & set(re.findall(r"\w+", best_row["location"].upper())):
+                    return None
 
             if best_row:
                 return best_row["event_id"], best_row["vtec_id"]

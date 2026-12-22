@@ -5,6 +5,7 @@ import logging
 import os
 import signal
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -23,6 +24,7 @@ from config import (
     __version__,
 )
 import utils.http
+from utils.log_redact import RedactingFormatter
 from utils.http import CircuitOpenError
 from utils.state_store import (
     check_integrity,
@@ -53,7 +55,7 @@ if __name__ == "__main__":
 logger = logging.getLogger("spc_bot")
 logger.setLevel(logging.INFO)
 logger.propagate = False
-formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s")
+formatter = RedactingFormatter("%(asctime)s [%(levelname)s] %(message)s")
 
 if not logger.handlers:
     ch = logging.StreamHandler()
@@ -341,9 +343,68 @@ _session_probe_failures = 0
 # invisible while api.weather.gov keeps the probe "healthy".
 _secondary_probe_failures = 0
 _secondary_probe_alerted = False
+_secondary_ok_streak = 0
+_secondary_down_since = 0.0
+_secondary_bounced_to = ""
+# Good probes in a row before an outage is over; one good answer mid-outage is not.
+_SECONDARY_RECOVERY_PROBES = 5
 # Tracked so _shutdown() can cancel the cache-cleanup background task
 # spawned in on_ready — otherwise systemd hangs on stop until SIGKILL.
 _cache_cleanup_task: "asyncio.Task | None" = None
+
+
+async def _send_dev_notice(title: str, description: str, color: discord.Color) -> None:
+    try:
+        ch = bot.get_channel(DEV_CHANNEL_ID) or await bot.fetch_channel(DEV_CHANNEL_ID)
+        await ch.send(embed=discord.Embed(title=title, description=description, color=color))
+    except Exception as alert_err:
+        logger.warning(f"Could not send IEM-degradation alert: {alert_err}")
+
+
+async def _track_secondary_probe(ok: bool, primary_role: bool, url: str) -> None:
+    """Alert once when IEM goes away and once when it is really back."""
+    global _secondary_probe_failures, _secondary_probe_alerted
+    global _secondary_ok_streak, _secondary_down_since
+    if ok:
+        if not _secondary_probe_alerted:
+            _secondary_probe_failures = 0
+            return
+        _secondary_ok_streak += 1
+        if _secondary_ok_streak < _SECONDARY_RECOVERY_PROBES:
+            return
+        minutes = int((time.monotonic() - _secondary_down_since) / 60)
+        logger.info(f"IEM probe recovered after {_secondary_probe_failures} failure(s)")
+        _secondary_probe_failures = 0
+        _secondary_probe_alerted = False
+        _secondary_ok_streak = 0
+        if primary_role:
+            await _send_dev_notice(
+                "✅ Watchdog: IEM is back",
+                f"`{url}` is answering again, about {minutes} minutes after the alert.",
+                discord.Color.green(),
+            )
+        return
+
+    _secondary_ok_streak = 0
+    _secondary_probe_failures += 1
+    if _secondary_probe_failures < 3 or _secondary_probe_alerted or not primary_role:
+        return
+    _secondary_probe_alerted = True
+    _secondary_down_since = time.monotonic()
+    if _secondary_bounced_to:
+        cause = (
+            f"Requests are redirected to `{_secondary_bounced_to}`, which usually means "
+            "this IP is blocked."
+        )
+    else:
+        cause = "It is timing out or returning errors, so IEM itself is probably slow or down."
+    await _send_dev_notice(
+        "⚠️ Watchdog: IEM unreachable",
+        f"`{url}` failed {_secondary_probe_failures} checks in a row while the NWS API is "
+        f"healthy. {cause} IEM text products, watch/MD fast paths, images and LSR polling "
+        "are degraded. You will get one message when it is back.",
+        discord.Color.orange(),
+    )
 
 
 async def send_bot_alert(title: str, description: str, critical: bool = False):
@@ -513,8 +574,11 @@ async def watchdog_task():
     _PROBE_SECONDARY = "https://mesonet.agron.iastate.edu/"
 
     async def _head_ok(url: str, require_same_host: bool = False) -> bool:
+        global _secondary_bounced_to
         if utils.http.http_session is None or utils.http.http_session.closed:
             return False
+        if require_same_host:
+            _secondary_bounced_to = ""
         # Deliberately direct: this probe is the canary for "our own IP is
         # blocked". Product fetches fall back to the proxy pool, so if the
         # probe used it too we would never notice the block.
@@ -531,6 +595,7 @@ async def watchdog_task():
                 # placeholder page on another host and still answer 200.
                 # Treat a cross-host bounce as a failed probe.
                 if require_same_host and urlparse(str(r.url)).netloc != urlparse(url).netloc:
+                    _secondary_bounced_to = urlparse(str(r.url)).netloc
                     logger.debug(
                         f"Session probe to {url} bounced off-host to {r.url} (status {r.status})"
                     )
@@ -552,33 +617,7 @@ async def watchdog_task():
     # IEM-only degradation: NWS API still fine, so the shared counter below
     # stays at zero. Track it separately and alert once per incident after
     # three consecutive cycles (~6 min) so a silent IP block can't sit unnoticed.
-    global _secondary_probe_failures, _secondary_probe_alerted
-    if secondary_ok:
-        if _secondary_probe_alerted:
-            logger.info(f"IEM probe recovered after {_secondary_probe_failures} failure(s)")
-        _secondary_probe_failures = 0
-        _secondary_probe_alerted = False
-    else:
-        _secondary_probe_failures += 1
-        if _secondary_probe_failures >= 3 and not _secondary_probe_alerted and primary_role:
-            _secondary_probe_alerted = True
-            try:
-                ch = bot.get_channel(DEV_CHANNEL_ID) or await bot.fetch_channel(DEV_CHANNEL_ID)
-                await ch.send(
-                    embed=discord.Embed(
-                        title="⚠️ Watchdog: IEM unreachable",
-                        description=(
-                            f"`{_PROBE_SECONDARY}` failed {_secondary_probe_failures} "
-                            "consecutive cycles while the NWS API is healthy — typically an "
-                            "IP-level block (requests bounce to a placeholder page on another "
-                            "host). Text products, watch/MD fast paths, autoplot images and "
-                            "LSR polling that depend on IEM are degraded."
-                        ),
-                        color=discord.Color.orange(),
-                    )
-                )
-            except Exception as alert_err:
-                logger.warning(f"Could not send IEM-degradation alert: {alert_err}")
+    await _track_secondary_probe(secondary_ok, primary_role, _PROBE_SECONDARY)
 
     if probe_healthy:
         if _session_probe_failures > 0:

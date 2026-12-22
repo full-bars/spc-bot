@@ -114,10 +114,10 @@ def parse_md_number(text: str) -> Optional[str]:
 
 def parse_watch_number_py(text: str) -> Optional[tuple]:
     """Python fallback: extract watch number and type (TORNADO or SVR)."""
-    m = re.search(r"(?:Tornado|Severe Thunderstorm)\s+Watch\s+Number\s+(\d+)", text, re.IGNORECASE)
+    m = re.search(r"(Tornado|Severe\s+Thunderstorm)\s+Watch\s+Number\s+(\d+)", text, re.IGNORECASE)
     if m:
-        watch_num = m.group(1).zfill(4)
-        wtype = "TORNADO" if "Tornado Watch" in text else "SVR"
+        watch_num = m.group(2).zfill(4)
+        wtype = "TORNADO" if m.group(1).lower() == "tornado" else "SVR"
         return (watch_num, wtype)
     return None
 

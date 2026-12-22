@@ -10,6 +10,7 @@ from discord.ext import commands
 from config import TROPICAL_CHANNEL_ID
 from utils.discord_send import safe_create_thread, safe_send
 from utils.nhc_landfall import detect_landfall
+from utils.nhc_storms import NHC_PRODUCT_NAMES
 from utils.nhc_storms import (
     SAFFIR_EMOJI,
     SAFFIR_SIMPSON_COLORS,
@@ -219,7 +220,8 @@ class TropicalCog(commands.Cog, name="Tropical"):
         if dedup_key in self._posted:
             return
 
-        product_type = pil_prefix or classify_product(product_id)
+        # NWWS passes the PIL (TCP); everything downstream expects the name (ADVISORY).
+        product_type = NHC_PRODUCT_NAMES.get(pil_prefix, pil_prefix) or classify_product(product_id)
         if not product_type:
             return
 

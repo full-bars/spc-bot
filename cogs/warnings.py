@@ -639,7 +639,9 @@ class WarningsCog(commands.Cog):
             office = vtec.get("office", "NWS")
             from utils.state_store import find_matching_tornado
 
-            match = await find_matching_tornado(office, time.time(), location, window_hours=1.0)
+            match = await find_matching_tornado(
+                office, time.time(), location, window_hours=1.0, vtec_id=vtec_id
+            )
 
             event_id = match[0] if match else warning_event_id(vtec_id)
 
