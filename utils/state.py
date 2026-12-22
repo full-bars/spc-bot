@@ -384,6 +384,13 @@ class BotState:
         self.sounding_handled_watches.add(watch_number)
         await state_store.add_sounding_handled_watch(watch_number)
 
+    async def expire_warning_dedup(self) -> None:
+        """Forget last year's warnings so a reused VTEC number posts again."""
+        from utils import state_store
+
+        for vtec_id in await state_store.forget_old_warnings():
+            self.posted_warnings.pop(vtec_id, None)
+
     async def prune_posted_warnings(self, max_size: int = 5000) -> int:
         """Trim posted_warnings to the most recent ``max_size`` entries across
         SQLite, Redis, and the in-memory dict.

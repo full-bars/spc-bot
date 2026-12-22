@@ -19,6 +19,7 @@ from config import (
     SPC_CHANNEL_ID,
     SPC_VALID_WATCHES_URL,
 )
+from utils.dedup import yearly_key
 from utils.backoff import TaskBackoff
 from utils.cache import (
     download_single_image,
@@ -355,7 +356,10 @@ class WatchesCog(commands.Cog):
         reservation is released in finally so a failed send still retries.
         """
         watch_num = watch_num.zfill(4)
-        if watch_num in self.bot.state.posted_watches or watch_num in self._watch_inflight:
+        if (
+            yearly_key(watch_num) in self.bot.state.posted_watches
+            or watch_num in self._watch_inflight
+        ):
             return
         self._watch_inflight.add(watch_num)
         try:
@@ -418,7 +422,7 @@ class WatchesCog(commands.Cog):
         # populate it with real expiry/zone data on the next cycle.
         # Adding partial nws_info now causes false cancellations when
         # the NWS API hasn't indexed the watch yet.
-        await self.bot.state.add_posted_watch(str(watch_num))
+        await self.bot.state.add_posted_watch(yearly_key(watch_num))
         self.bot.state.last_post_times["watch"] = now_utc
         logger.info(f"iembot-triggered: posted watch #{watch_num}")
         sounding_cog = self.bot.cogs.get("SoundingCog")
@@ -532,13 +536,16 @@ class WatchesCog(commands.Cog):
             # ── New watches ────────────────────────────────────────────────
             for watch_num, nws_info in nws_watches.items():
                 self.bot.state.active_watches[watch_num] = nws_info
-                if watch_num in self.bot.state.posted_watches or watch_num in self._watch_inflight:
+                if (
+                    yearly_key(watch_num) in self.bot.state.posted_watches
+                    or watch_num in self._watch_inflight
+                ):
                     sounding_cog = self.bot.cogs.get("SoundingCog")
                     if (
                         sounding_cog
                         and isinstance(nws_info, dict)
                         and nws_info.get("affected_zones")
-                        and watch_num not in self.bot.state.sounding_handled_watches
+                        and yearly_key(watch_num) not in self.bot.state.sounding_handled_watches
                     ):
                         t = asyncio.create_task(
                             sounding_cog.post_soundings_for_watch(watch_num, nws_info, channel)
@@ -584,7 +591,7 @@ class WatchesCog(commands.Cog):
                         channel, context=f"watch #{watch_num} ({wtype})", embed=embed, files=files
                     )
                     if message:
-                        await self.bot.state.add_posted_watch(str(watch_num))
+                        await self.bot.state.add_posted_watch(yearly_key(watch_num))
                         self.bot.state.last_post_times["watch"] = datetime.now(timezone.utc)
                         logger.info(f"Posted watch #{watch_num}")
                         sounding_cog = self.bot.cogs.get("SoundingCog")

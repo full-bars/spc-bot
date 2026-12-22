@@ -36,6 +36,7 @@ from cogs.sounding_utils import (
 )
 from cogs.sounding_views import CombinedSoundingView, post_sounding, send_sounding_embed
 from config import CACHE_DIR, SOUNDING_CHANNEL_ID
+from utils.dedup import yearly_key
 from utils.db import get_watch_centroid_cache, set_watch_centroid_cache
 from utils.spc_outlook import get_high_risk_polygon, is_inside_polygon
 from utils.state_store import (
@@ -131,7 +132,7 @@ class SoundingCog(commands.Cog):
 
     async def _mark_watch_handled(self, watch_num: str):
         """Mark a watch as having soundings handled in memory and persistent store."""
-        await self.bot.state.add_sounding_handled_watch(watch_num)
+        await self.bot.state.add_sounding_handled_watch(yearly_key(watch_num))
 
     async def _resolve_watch_centroid(self, watch_num: str, info: dict) -> Optional[tuple]:
         """Memoized centroid lookup for a watch. Returns (lat, lon) or None.
@@ -640,7 +641,7 @@ class SoundingCog(commands.Cog):
         time (any hour, not locked to 00z/12z), posts up to 3 RAOB + 2 ACARS.
         """
         await self._ensure_restored()
-        if watch_num in self.bot.state.sounding_handled_watches:
+        if yearly_key(watch_num) in self.bot.state.sounding_handled_watches:
             return
 
         # Use SOUNDING_CHANNEL_ID if configured, fallback to passed channel.

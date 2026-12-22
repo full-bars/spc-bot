@@ -13,6 +13,7 @@ from discord.ext import commands, tasks
 
 from cogs.iembot import get_cached_md_text
 from config import AUTO_CACHE_FILE, SPC_CHANNEL_ID, SPC_MD_INDEX_URL
+from utils.dedup import yearly_key
 from utils.backoff import TaskBackoff
 from utils.cache import (
     download_single_image,
@@ -675,7 +676,7 @@ class MesoscaleCog(commands.Cog):
         # through and double-post. Reserve the slot synchronously here so the
         # second caller bails immediately; released in finally so a failed send
         # still retries on the next trigger.
-        if md_num in self.bot.state.posted_mds or md_num in self._md_inflight:
+        if yearly_key(md_num) in self.bot.state.posted_mds or md_num in self._md_inflight:
             return
         self._md_inflight.add(md_num)
         try:
@@ -724,9 +725,9 @@ class MesoscaleCog(commands.Cog):
             if not msg:
                 return
 
-            self.bot.state.posted_mds.add(md_num)
+            self.bot.state.posted_mds.add(yearly_key(md_num))
             self.bot.state.active_mds.add(md_num)
-            await self.bot.state.add_posted_md(str(md_num))
+            await self.bot.state.add_posted_md(yearly_key(md_num))
             self.bot.state.last_post_times["md"] = datetime.now(timezone.utc)
 
             # Create thread for discussion text and AI summary
@@ -881,7 +882,7 @@ class MesoscaleCog(commands.Cog):
                 # the moment SPC comes back up.
                 if not is_fallback:
                     self.bot.state.active_mds.add(md_num)
-                if md_num in self.bot.state.posted_mds:
+                if yearly_key(md_num) in self.bot.state.posted_mds:
                     continue
 
                 logger.info(f"New MD detected: #{md_num}")
@@ -940,7 +941,7 @@ class MesoscaleCog(commands.Cog):
                     # Track in active_mds after a successful post regardless of source —
                     # we genuinely just announced this MD and need to cancel it later.
                     self.bot.state.active_mds.add(md_num)
-                    await self.bot.state.add_posted_md(str(md_num))
+                    await self.bot.state.add_posted_md(yearly_key(md_num))
                     self.bot.state.last_post_times["md"] = datetime.now(timezone.utc)
 
                     # Create thread for discussion text and AI summary

@@ -9,13 +9,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from config import (
-    FFW_CHANNEL_ID,
-    SPS_CHANNEL_ID,
-    SVR_CHANNEL_ID,
-    TOR_CHANNEL_ID,
-    WARNINGS_CHANNEL_ID,
-)
+from utils.channel_health import channel_report
 from utils.state_store import get_state, set_state
 
 logger = logging.getLogger("spc_bot.warning_channels")
@@ -25,13 +19,6 @@ _PHENOM_LABELS = {
     "svr": "Severe Thunderstorm Warning",
     "ffw": "Flash Flood Warning",
     "sps": "Special Weather Statement",
-}
-
-_STATIC_DEFAULTS = {
-    "tor": TOR_CHANNEL_ID,
-    "svr": SVR_CHANNEL_ID,
-    "ffw": FFW_CHANNEL_ID,
-    "sps": SPS_CHANNEL_ID,
 }
 
 
@@ -89,27 +76,21 @@ class WarningChannelsCog(commands.Cog):
         )
 
     @app_commands.command(
-        name="displaysetup", description="Show current warning channel routing configuration"
+        name="displaysetup",
+        description="Show where the bot posts and whether it has permission there",
     )
     async def display_setup(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
 
-        lines = []
-        for code, label in _PHENOM_LABELS.items():
-            override = await get_state(f"warning_channel:{code}")
-            if override == "disabled":
-                lines.append(f"**{label}**: 🔕 Disabled")
-            elif override:
-                lines.append(f"**{label}**: <#{override}>")
-            else:
-                static_id = _STATIC_DEFAULTS.get(code, WARNINGS_CHANNEL_ID)
-                lines.append(f"**{label}**: <#{static_id}> *(default)*")
-
+        report = await channel_report(interaction.client)
+        broken = sum(d.broken for d in report)
         embed = discord.Embed(
-            title="⚙️ Warning Channel Configuration",
-            description="\n".join(lines),
-            color=discord.Color.blurple(),
+            title="⚙️ Posting Channels",
+            description="\n".join(d.line() for d in report),
+            color=discord.Color.red() if broken else discord.Color.blurple(),
         )
+        if broken:
+            embed.set_footer(text=f"{broken} destination(s) cannot be posted to")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
     @app_commands.command(name="disablewarnings", description="Stop posting a warning type")

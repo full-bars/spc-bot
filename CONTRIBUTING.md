@@ -53,7 +53,7 @@ or inline where invoked, not into the configured channels.
 | `/sigtor` | List significant (EF2+) tornadoes via the interactive dashboard |
 | `/archive` | Search the tornado environmental forensics archive by radar and/or date |
 | `/enablewarnings` | Configure per-type warning channels (TOR, SVR, FFW, SPS) with a multi-select interface |
-| `/displaysetup` | Show the current warning channel routing configuration |
+| `/displaysetup` | Show every posting channel and whether the bot has permission to post there |
 | `/disablewarnings` | Disable all warning routing overrides and revert to static `.env` config |
 
 ### Model Forecasts

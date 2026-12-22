@@ -859,6 +859,19 @@ async def prune_posted_warnings(max_size: int = 500) -> None:
         pass
 
 
+async def forget_old_warnings() -> list[str]:
+    """Drop warnings too old to be current from the dedup hash; SQLite keeps them."""
+    cutoff = time.time() - sqlite_backend.WARNING_DEDUP_SECONDS
+    old = await sqlite_backend.get_warning_ids_posted_before(cutoff)
+    if old:
+        _cache_invalidate("posted_warnings")
+        try:
+            await _redis_cmd("HDEL", _k_posted_warnings(), *old)
+        except _RedisUnavailable:
+            pass
+    return old
+
+
 # ── Soundings ─────────────────────────────────────────────────────────────────
 
 

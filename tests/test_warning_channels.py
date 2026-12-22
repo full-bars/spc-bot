@@ -61,7 +61,7 @@ async def test_display_setup():
             return "54321"
         return None
 
-    with patch("cogs.warning_channels.get_state", AsyncMock(side_effect=mock_get_state)):
+    with patch("utils.channel_health.get_state", AsyncMock(side_effect=mock_get_state)):
         await cog.display_setup.callback(cog, interaction)
 
     interaction.response.defer.assert_called_once()

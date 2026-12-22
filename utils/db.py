@@ -801,6 +801,23 @@ async def get_warning_counts_for_date(since: float, until: float) -> dict:
         return {}
 
 
+# VTEC numbers restart every year. No warning lasts anywhere near this long, so an
+# older row is an earlier warning, not the one now being posted.
+WARNING_DEDUP_SECONDS = 60 * 24 * 3600
+
+
+async def get_warning_ids_posted_before(cutoff: float) -> list[str]:
+    try:
+        async with get_read_db() as db:
+            rows = await db.execute_fetchall(
+                "SELECT vtec_id FROM posted_warnings WHERE posted_at < ?", (cutoff,)
+            )
+        return [row[0] for row in rows]
+    except Exception as e:
+        logger.warning(f"get_warning_ids_posted_before failed: {e}")
+        return []
+
+
 async def add_posted_warning(
     vtec_id: str,
     message_id: int,
@@ -835,6 +852,8 @@ async def add_posted_warning(
            ON CONFLICT(vtec_id) DO UPDATE SET
              message_id=excluded.message_id,
              channel_id=excluded.channel_id,
+             posted_at=CASE WHEN excluded.posted_at - posted_warnings.posted_at > ?
+                            THEN excluded.posted_at ELSE posted_warnings.posted_at END,
              area=excluded.area,
              tornado_confidence=excluded.tornado_confidence,
              tornado_severity=excluded.tornado_severity,
@@ -850,6 +869,7 @@ async def add_posted_warning(
             tornado_severity,
             severity,
             raw_text,
+            WARNING_DEDUP_SECONDS,
         ),
         f"add_posted_warning({vtec_id})",
     )

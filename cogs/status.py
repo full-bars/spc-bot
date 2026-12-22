@@ -18,6 +18,7 @@ from cogs.mesoscale import (
     fetch_md_details,
 )
 from config import MANUAL_CACHE_FILE, SCP_IMAGE_URLS, SPC_URLS, WPC_IMAGE_URLS, __version__
+from utils.channel_health import channel_report
 from utils.cache import (
     check_all_urls_exist_parallel,
     download_images_parallel,
@@ -555,6 +556,20 @@ class StatusView(discord.ui.View):
         # Cluster status (Primary/Standby nodes)
         cluster_val = await self._get_cluster_status()
         embed.add_field(name="🔗 Cluster Status", value=cluster_val, inline=False)
+
+        # Posting channels
+        try:
+            report = await channel_report(self.bot)
+            broken = [d for d in report if d.broken]
+            if broken:
+                channels_val = "\n".join(d.line() for d in broken)[:980]
+                channels_val += "\nDetails: `/displaysetup`"
+                embed.color = discord.Color.red()
+            else:
+                channels_val = f"✅ Can post to all {sum(not d.disabled for d in report)}"
+        except Exception as e:
+            channels_val = f"⚠️ Error: {e}"
+        embed.add_field(name="📮 Posting Channels", value=channels_val, inline=False)
 
         # Circuits
         open_circuits = [

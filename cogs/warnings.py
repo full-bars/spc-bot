@@ -44,6 +44,8 @@ from cogs.warning_ui import (
     EnvironmentalView,
     TornadoDashboardView,
 )
+from utils.channel_health import channel_report, missing_perms
+from utils.dedup import warning_event_id
 from config import (
     FFW_CHANNEL_ID,
     NWS_ALERTS_WARNINGS_URL,
@@ -127,32 +129,24 @@ class WarningsCog(commands.Cog):
 
         self.auto_poll_warnings.start()
         self.prune_posted_warnings_loop.start()
+        self.channel_access_loop.start()
 
     def cog_unload(self):
         self.auto_poll_warnings.cancel()
         self.prune_posted_warnings_loop.cancel()
+        self.channel_access_loop.cancel()
 
     # ── Warning Channel Routing ─────────────────────────────────────────────
 
     def _check_channel_perms(self, channel) -> list[str]:
         """Return list of missing permission names needed to post warnings."""
-        if not hasattr(channel, "guild") or not channel.guild:
-            return []
-        me = channel.guild.me
-        if not me:
-            return []
-        perms = channel.permissions_for(me)
-        return [
-            p
-            for p in ("send_messages", "embed_links", "attach_files")
-            if not getattr(perms, p, False)
-        ]
+        return missing_perms(channel)
 
     async def _notify_channel_error(self, channel, missing: list[str]) -> None:
         """Alert the health channel about a permission problem (once per session per channel)."""
         ch_id = getattr(channel, "id", 0)
         if ch_id in self._perm_warned:
-            logger.warning(f"Still missing perms {missing} in channel {ch_id}")
+            logger.debug(f"Still missing perms {missing} in channel {ch_id}")
             return
         self._perm_warned.add(ch_id)
         ch_name = getattr(channel, "name", str(ch_id))
@@ -232,6 +226,46 @@ class WarningsCog(commands.Cog):
                 await self._notify_channel_error(channel, missing)
                 return None
         return cast(discord.abc.Messageable, channel) if channel else None
+
+    @tasks.loop(minutes=5)
+    async def channel_access_loop(self):
+        """Alert when a posting channel stops working, before a warning needs it."""
+        if not self.bot.state.is_primary:
+            return
+        try:
+            await self._check_channel_access()
+        except Exception as e:
+            logger.exception(f"channel_access_loop failed: {e}")
+
+    @channel_access_loop.before_loop
+    async def _before_channel_access(self):
+        await self.bot.wait_until_ready()
+
+    async def _check_channel_access(self) -> None:
+        # A gateway reconnect or an unavailable guild hides channels that still exist.
+        if not self.bot.is_ready() or not self._guilds_available():
+            return
+        report = [d for d in await channel_report(self.bot) if not d.disabled]
+        broken = {d.channel_id for d in report if d.broken}
+        new = broken - self._perm_warned
+        recovered = self._perm_warned - broken
+        if not new and not recovered:
+            return
+        from main import send_bot_alert
+
+        if new:
+            self._perm_warned.update(new)
+            lines = "\n".join(d.line() for d in report if d.channel_id in new)
+            logger.error(f"Cannot post to channel(s): {sorted(new)}")
+            await send_bot_alert(
+                "Cannot Post to Channel",
+                f"{lines}\nPosts for these are being **skipped** until this is fixed.",
+                critical=True,
+            )
+        if recovered:
+            self._perm_warned.difference_update(recovered)
+            ids = ", ".join(f"<#{i}>" for i in sorted(recovered))
+            await send_bot_alert("Channel Access Restored", f"✅ Posting works again in {ids}.")
 
     async def _dispatch_subscriptions(self, vtec: dict, raw_text: str, event_title: str):
         """Check user subscriptions and dispatch DMs."""
@@ -547,7 +581,7 @@ class WarningsCog(commands.Cog):
 
             match = await find_matching_tornado(office, time.time(), location, window_hours=1.0)
 
-            event_id = match[0] if match else f"NWS:WARN:{vtec_id}"
+            event_id = match[0] if match else warning_event_id(vtec_id)
 
             await add_significant_event(
                 event_id=event_id,
@@ -877,6 +911,7 @@ class WarningsCog(commands.Cog):
                 logger.info(
                     f"Pruned {removed} posted_warnings entries (cap={self.POSTED_WARNINGS_MAX})"
                 )
+            await self.bot.state.expire_warning_dedup()
             if len(self._cancelled_warnings) > 10000:
                 # FIFO eviction: pop oldest entries.  Python dicts preserve
                 # insertion order >= 3.7, so iterating gives oldest-first.

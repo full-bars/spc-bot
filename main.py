@@ -4,6 +4,7 @@ import json as _json
 import logging
 import os
 import signal
+import sys
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -12,7 +13,15 @@ import discord
 import discord.app_commands
 from discord.ext import commands, tasks
 
-from config import CACHE_DIR, CONFIG, DEV_CHANNEL_ID, HEALTH_CHANNEL_ID, TOKEN, __version__
+from config import (
+    CACHE_DIR,
+    CONFIG,
+    DEV_CHANNEL_ID,
+    HEALTH_CHANNEL_ID,
+    SPC_CHANNEL_ID,
+    TOKEN,
+    __version__,
+)
 import utils.http
 from utils.http import CircuitOpenError
 from utils.state_store import (
@@ -33,6 +42,12 @@ from utils.state_store import (
 from utils.cache import hydrate_validators_from_store
 from utils.state import BotState, RecentLogHandler
 from cogs import ALL_EXTENSIONS
+
+# Run as a script, this module is `__main__`. Without the alias, the
+# `from main import send_bot_alert` in other modules loads a second copy of this
+# file, which fails, so no alert from them ever reaches Discord.
+if __name__ == "__main__":
+    sys.modules["main"] = sys.modules[__name__]
 
 # ── Logging setup ────────────────────────────────────────────────────────────
 logger = logging.getLogger("spc_bot")
@@ -332,19 +347,8 @@ _cache_cleanup_task: "asyncio.Task | None" = None
 
 
 async def send_bot_alert(title: str, description: str, critical: bool = False):
-    """Post a health alert embed to the health/SPC channel."""
+    """Post a health alert embed, falling back if the health channel is unusable."""
     try:
-        channel = bot.get_channel(HEALTH_CHANNEL_ID)
-        if not channel:
-            try:
-                channel = await bot.fetch_channel(HEALTH_CHANNEL_ID)
-            except discord.HTTPException as e:
-                logger.error(f"[ALERT] Could not fetch health channel to send alert '{title}': {e}")
-                return
-
-        if not channel:
-            logger.error(f"[ALERT] Health channel not found after fetch for alert: {title}")
-            return
         color = discord.Color.red() if critical else discord.Color.orange()
         embed = discord.Embed(
             title=f"{'🚨' if critical else '⚠️'}  Bot Health Alert — {title}",
@@ -353,8 +357,19 @@ async def send_bot_alert(title: str, description: str, critical: bool = False):
             timestamp=datetime.now(timezone.utc),
         )
         embed.set_footer(text="WXModelBot Health Monitor")
-        await channel.send(embed=embed)
-        logger.warning(f"[ALERT] Sent Discord alert: {title}")
+
+        for channel_id in dict.fromkeys((HEALTH_CHANNEL_ID, DEV_CHANNEL_ID, SPC_CHANNEL_ID)):
+            try:
+                channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+                await channel.send(embed=embed)
+                logger.warning(f"[ALERT] Sent Discord alert: {title}")
+                return
+            except Exception as e:
+                logger.error(f"[ALERT] Channel {channel_id} failed for alert '{title}': {e}")
+
+        owner = (await bot.application_info()).owner
+        await owner.send(embed=embed)
+        logger.warning(f"[ALERT] Sent alert to the bot owner by DM: {title}")
     except Exception as e:
         logger.exception(f"[ALERT] Failed to send Discord alert '{title}': {e}")
 
