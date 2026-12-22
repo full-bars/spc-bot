@@ -50,6 +50,7 @@ class NWSAlertFeature(BaseModel):
     id: str
     type: str = "Feature"
     properties: NWSAlertProperties
+    geometry: Optional[dict] = None
 
 
 class NWSAlertResponse(BaseModel):
@@ -57,3 +58,5 @@ class NWSAlertResponse(BaseModel):
     features: List[NWSAlertFeature] = Field(default_factory=list)
     title: Optional[str] = None
     updated: Optional[datetime] = None
+    # VTEC strings of features that failed validation: still active, just unreadable
+    unreadable_vtec: List[str] = Field(default_factory=list)

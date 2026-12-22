@@ -56,7 +56,7 @@ WIND...60MPH
 $$
 
 ABC
-/O.NEW.KOUN.SV.W.0042.260427T2018Z-260427T2115Z/
+/O.NEW.KOUN.SV.W.0042.260427T2018Z-300427T2115Z/
 """
 
 
@@ -276,6 +276,8 @@ def _make_cog(posted: dict | None = None) -> WarningsCog:
     from utils.state import PostedWarningClaim
 
     cog = WarningsCog.__new__(WarningsCog)
+
+    cog._subscriptions_sent = {}
     cog._in_flight_vtecs = set()
     cog._perm_warned = set()
     cog._discover_sem = asyncio.Semaphore(5)
@@ -743,6 +745,8 @@ def _make_tick_cog(active=None, posted=None):
     from utils.state import PostedWarningClaim
 
     cog = WarningsCog.__new__(WarningsCog)
+
+    cog._subscriptions_sent = {}
     cog._in_flight_vtecs = set()
     cog._perm_warned = set()
     cog._discover_sem = asyncio.Semaphore(5)
@@ -881,7 +885,7 @@ async def test_tick_initial_discovery_posts_active_warning_missed_at_startup(mon
     vtec_id = "KOUN.SV.W.0099"
     cog, channel = _make_tick_cog()  # empty posted_warnings
 
-    vtec_str = "/O.CON.KOUN.SV.W.0099.260429T2018Z-260429T2115Z/"
+    vtec_str = "/O.CON.KOUN.SV.W.0099.260429T2018Z-300429T2115Z/"
     feature = _nws_feature(vtec_str, area="Logan, Kingfisher")
     content = _nws_response([feature])
 
@@ -929,7 +933,7 @@ async def test_tick_con_area_change_posts_partial_update(monkeypatch):
     cog, channel = _make_tick_cog(active=active, posted=posted)
 
     # API shows the warning continuing but with a smaller area (partial cancel)
-    vtec_str = "/O.CON.KOUN.SV.W.0042.260429T2018Z-260429T2115Z/"
+    vtec_str = "/O.CON.KOUN.SV.W.0042.260429T2018Z-300429T2115Z/"
     feature = _nws_feature(vtec_str, area="Noble, Garfield")
     content = _nws_response([feature])
 
@@ -982,7 +986,7 @@ async def test_tick_con_area_change_logs_confirmed_tornado(monkeypatch):
 
     cog, channel = _make_tick_cog(active=active, posted=posted)
 
-    vtec_str = "/O.CON.KOUN.TO.W.0042.260429T2018Z-260429T2115Z/"
+    vtec_str = "/O.CON.KOUN.TO.W.0042.260429T2018Z-300429T2115Z/"
     feature = _nws_feature(
         vtec_str,
         event="Tornado Warning",
@@ -1046,7 +1050,7 @@ async def test_tick_con_area_change_logs_tornado_when_channel_disabled(monkeypat
 
     cog, channel = _make_tick_cog(active=active, posted=posted)
 
-    vtec_str = "/O.CON.KOUN.TO.W.0042.260429T2018Z-260429T2115Z/"
+    vtec_str = "/O.CON.KOUN.TO.W.0042.260429T2018Z-300429T2115Z/"
     feature = _nws_feature(
         vtec_str,
         event="Tornado Warning",
@@ -1099,7 +1103,7 @@ async def test_tick_cancelled_warning_not_reactivated(monkeypatch):
     cog, channel = _make_tick_cog()
     cog._cancelled_warnings[vtec_id] = None
 
-    vtec_str = "/O.CON.KOUN.SV.W.0042.260429T2018Z-260429T2115Z/"
+    vtec_str = "/O.CON.KOUN.SV.W.0042.260429T2018Z-300429T2115Z/"
     feature = _nws_feature(vtec_str)
     content = _nws_response([feature])
 

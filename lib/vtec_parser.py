@@ -73,10 +73,10 @@ def _parse_vtec_py(text: str) -> Optional[dict]:
 
 def _parse_warning_polygon_py(text: str) -> Optional[List[Tuple[float, float]]]:
     """Python fallback for parse_warning_polygon — mirrors Rust parser."""
-    idx = text.lower().find("lat...lon")
-    if idx < 0:
+    marker = re.search(r"lat\.\.\.lon", text, re.IGNORECASE)
+    if not marker:
         return None
-    cursor = text[idx + 9:]
+    cursor = text[marker.end() :]
 
     raw_ints: list[int] = []
     while cursor:
@@ -109,6 +109,28 @@ def parse_vtec(text: str) -> Optional[dict]:
         except Exception as e:
             logger.warning(f"Rust parse_vtec failed, falling back to Python: {e}")
     return _parse_vtec_py(text)
+
+
+def parse_product_vtec(text: str) -> Tuple[Optional[dict], str]:
+    """The VTEC that describes a product, and the text that goes with it.
+
+    When some counties drop out, one product carries a CAN segment first and a
+    CON segment for the same event after it. The event is still in effect, so
+    the continuing segment is returned in place of the cancellation.
+    """
+    first = parse_vtec(text)
+    if not first or first["action"] not in ("CAN", "EXP"):
+        return first, text
+    for segment in text.split("$$"):
+        for match in _VTEC_RE.finditer(segment):
+            other = _parse_vtec_py(match.group(0))
+            if (
+                other
+                and other["vtec_id"] == first["vtec_id"]
+                and other["action"] in ("CON", "EXT", "EXA")
+            ):
+                return other, segment
+    return first, text
 
 
 def parse_warning_polygon(

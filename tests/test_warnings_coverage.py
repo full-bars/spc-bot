@@ -97,7 +97,7 @@ def test_parse_alert_response_invalid_json():
 def test_parse_alert_response_wrong_shape():
     cog = warnings.WarningsCog(MagicMock())
     # A feature with a non-string id fails pydantic validation -> None.
-    assert cog._parse_alert_response(b'{"features": [{"id": 5}]}') is None
+    assert cog._parse_alert_response(b'{"features": [{"id": 5}]}').features == []
 
 
 # ── Channel-error notification ───────────────────────────────────────────────

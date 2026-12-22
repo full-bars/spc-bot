@@ -46,6 +46,7 @@ from cogs.warning_ui import (
 )
 from utils.channel_health import channel_report, missing_perms
 from utils.dedup import warning_event_id
+from utils.state import _parse_vtec_end_ts
 from config import (
     FFW_CHANNEL_ID,
     NWS_ALERTS_WARNINGS_URL,
@@ -55,6 +56,7 @@ from config import (
     WARNINGS_CHANNEL_ID,
 )
 from lib.vad_plotter.radar_coords import get_nearest_radar
+from lib.vtec_parser import parse_product_vtec
 from lib.vtec_parser import get_polygon_centroid, parse_vtec, parse_warning_polygon
 from utils.backoff import TaskBackoff
 from utils.discord_send import safe_send
@@ -96,6 +98,16 @@ def _log_task_exception(task: asyncio.Task) -> None:
         logger.error("Background task failed", exc_info=exc)
 
 
+def _geometry_points(geometry: dict | None) -> list:
+    """(lat, lon) vertices of an NWS GeoJSON polygon or multipolygon."""
+    if not geometry:
+        return []
+    rings = geometry.get("coordinates") or []
+    if geometry.get("type") == "Polygon":
+        rings = [rings]
+    return [(lat, lon) for polygon in rings for ring in polygon[:1] for lon, lat, *_ in ring]
+
+
 class WarningsCog(commands.Cog):
     MANAGED_TASK_NAMES = [
         ("auto_poll_warnings", "auto_poll_warnings"),
@@ -114,6 +126,8 @@ class WarningsCog(commands.Cog):
         self._cancellation_claims: dict[str, object] = {}
         self._cancellation_attempts: dict[str, int] = {}
         self._in_flight_vtecs: set[str] = set()
+        self._subscriptions_sent: dict[str, None] = {}
+        self.last_api_success: float | None = None
         self._perm_warned: set[int] = set()
         self._discover_sem = asyncio.Semaphore(5)
         self._absence_count: dict[str, int] = {}
@@ -267,7 +281,35 @@ class WarningsCog(commands.Cog):
             ids = ", ".join(f"<#{i}>" for i in sorted(recovered))
             await send_bot_alert("Channel Access Restored", f"✅ Posting works again in {ids}.")
 
-    async def _dispatch_subscriptions(self, vtec: dict, raw_text: str, event_title: str):
+    def _subscribe_once(
+        self,
+        vtec: dict,
+        raw_text: str,
+        event: str,
+        ugc_codes: list | None = None,
+        geometry: dict | None = None,
+    ) -> None:
+        """Start the subscriber DMs for a warning, once, apart from the channel post."""
+        vtec_id = vtec["vtec_id"]
+        if vtec_id in self._subscriptions_sent:
+            return
+        self._subscriptions_sent[vtec_id] = None
+        if len(self._subscriptions_sent) > 10000:
+            self._subscriptions_sent.pop(next(iter(self._subscriptions_sent)))
+        t = asyncio.create_task(
+            self._dispatch_subscriptions(vtec, raw_text, event, ugc_codes, geometry),
+            name=f"warn-subs-{vtec_id}",
+        )
+        t.add_done_callback(_log_task_exception)
+
+    async def _dispatch_subscriptions(
+        self,
+        vtec: dict,
+        raw_text: str,
+        event_title: str,
+        ugc_codes: list | None = None,
+        geometry: dict | None = None,
+    ):
         """Check user subscriptions and dispatch DMs."""
         from utils.db import get_all_user_subscriptions
         from utils.geo import haversine
@@ -277,9 +319,8 @@ class WarningsCog(commands.Cog):
         if not subs:
             return
 
-        poly_coords = parse_warning_polygon(raw_text)
-        if not poly_coords:
-            return
+        poly_coords = parse_warning_polygon(raw_text) or _geometry_points(geometry)
+        ugc_codes = ugc_codes or []
 
         text_upper = raw_text.upper()
         matched_users = set()
@@ -291,12 +332,14 @@ class WarningsCog(commands.Cog):
 
             if sub["sub_type"] == "state":
                 state = sub["sub_value"].upper()
-                if re.search(rf"\b{state}[CZ]\d{{3}}\b", text_upper):
+                if any(code.startswith(state) for code in ugc_codes) or re.search(
+                    rf"\b{state}[CZ]\d{{3}}\b", text_upper
+                ):
                     matched_users.add(user_id)
             elif sub["sub_type"] == "local":
                 lat, lon = sub["lat"], sub["lon"]
                 radius_km = sub["radius_km"]
-                if lat and lon and radius_km:
+                if lat and lon and radius_km and poly_coords:
                     for v_lat, v_lon in poly_coords:
                         dist = haversine(lat, lon, v_lat, v_lon)
                         # Expand radius by 15km to account for the polygon interior
@@ -339,12 +382,7 @@ class WarningsCog(commands.Cog):
         if not self.bot.state.is_primary:
             return
 
-        vtec = parse_vtec(raw_text)
-        channel = await self._resolve_warning_channel(
-            event, vtec_phenom=vtec.get("phenom") if vtec else None
-        )
-        if not channel:
-            return
+        vtec, raw_text = parse_product_vtec(raw_text)
         if vtec:
             logger.debug(
                 f"[WARN_VTEC] iembot {event}: {vtec['vtec_id']} phenom={vtec.get('phenom')}"
@@ -380,7 +418,20 @@ class WarningsCog(commands.Cog):
             return
 
         # PR D: Lifecycle fast-path (cancel/expire/upgrade)
+        live = action in ("NEW", "CON", "EXT", "EXA")
+
+        # A follow-up that arrives while the issuance is still being sent waits for
+        # it, or an escalation is lost. A second copy of the issuance does not.
+        if action != "NEW":
+            for _ in range(60):
+                if vtec_id not in self._in_flight_vtecs:
+                    break
+                await asyncio.sleep(0.5)
+
         if action in ("CAN", "EXP", "UPG"):
+            if vtec_id not in self.bot.state.posted_warnings:
+                # Remember it, so a delayed copy of the issuance is not posted.
+                self._cancelled_warnings[vtec_id] = None
             if vtec_id in self.bot.state.active_warnings:
                 reason = (
                     "Cancelled"
@@ -394,18 +445,27 @@ class WarningsCog(commands.Cog):
                     await self.bot.state.add_posted_product_id(product_id)
             return
 
-        # ── Pipeline fast-path for updates (CON, EXT, EXA) ─────────────────────
-        is_update = action in ("CON", "EXT", "EXA")
-
-        # We only treat it as an update if we have actually posted the issuance.
-        # Otherwise (e.g. startup discovery), it proceeds as an issuance.
-        if is_update and vtec_id not in self.bot.state.posted_warnings:
-            is_update = False
-
-        if not is_update and action != "NEW":
+        # Replays and delayed traffic must not bring back a finished warning.
+        end_ts = _parse_vtec_end_ts(vtec.get("end") or "")
+        if not live or vtec_id in self._cancelled_warnings:
+            return
+        if end_ts is not None and end_ts < time.time():
+            logger.info(f"Ignoring {product_id}: {vtec_id} has already ended")
             return
 
+        # An update only if we posted the issuance. A CON, EXT or EXA seen first
+        # (bot was down, issuance missed) is posted as the issuance.
+        is_update = action != "NEW" and vtec_id in self.bot.state.posted_warnings
+
         if not is_update and vtec_id in self.bot.state.posted_warnings:
+            return
+
+        if not is_update:
+            # Subscribers are told even when the channel cannot be posted to.
+            self._subscribe_once(vtec, raw_text, event)
+
+        channel = await self._resolve_warning_channel(event, vtec_phenom=vtec.get("phenom"))
+        if not channel:
             return
 
         # ── In-Flight Deduplication ──────────────────────────────────────────
@@ -432,20 +492,18 @@ class WarningsCog(commands.Cog):
             raise
 
         msg = None
+        previous = self.bot.state.active_warnings.get(vtec_id)
         try:
             async with self.bot.state.claim_posted_warning(vtec_id) as claim:
                 self.bot.state.active_warnings[vtec_id] = vtec
 
-                # Dispatch subscriptions for new issuances
-                if not is_update:
-                    t = asyncio.create_task(
-                        self._dispatch_subscriptions(vtec, raw_text, event),
-                        name=f"warn-subs-{vtec_id}",
-                    )
-                    t.add_done_callback(_log_task_exception)
-
                 # Log significant events (tornadoes, hail, wind) to DB
-                event_id = await self._check_and_log_significant_event(event, raw_text, vtec)
+                try:
+                    event_id = await self._check_and_log_significant_event(event, raw_text, vtec)
+                except Exception as e:
+                    # Archiving must never stand between a warning and the channel.
+                    logger.exception(f"Could not log significant event {vtec_id}: {e}")
+                    event_id = None
 
                 emoji, display_event, color, footer_id = get_warning_style(
                     event, raw_text, vtec=vtec
@@ -528,6 +586,8 @@ class WarningsCog(commands.Cog):
                     await self.bot.state.remove_posted_product_id(product_id)
                     if not is_update:
                         self.bot.state.active_warnings.pop(vtec_id, None)
+                    elif previous is not None:
+                        self.bot.state.active_warnings[vtec_id] = previous
             finally:
                 self._in_flight_vtecs.discard(vtec_id)
 
@@ -818,7 +878,7 @@ class WarningsCog(commands.Cog):
         event_base = self._PHENOM_EVENT.get((phenom, sig), f"{phenom}.{sig} Warning")
         _, display_event, _, footer_id = get_warning_style(event_base, "", vtec=vtec or {})
 
-        action_verb = "cancels" if reason == "Cancelled" else "expires"
+        action_verb = {"Cancelled": "cancels", "Upgraded": "upgrades"}.get(reason, "expires")
         area_str = f" for {area}" if area else ""
 
         # Build a cancellation vtec dict with CAN/EXP action for the URL.
@@ -832,7 +892,7 @@ class WarningsCog(commands.Cog):
             cancel_vtec.setdefault("phenom", phenom_)
             cancel_vtec.setdefault("sig", sig_)
             cancel_vtec.setdefault("etn", etn_)
-        cancel_vtec["action"] = "CAN" if reason == "Cancelled" else "EXP"
+        cancel_vtec["action"] = {"Cancelled": "CAN", "Upgraded": "UPG"}.get(reason, "EXP")
         if not cancel_vtec.get("start"):
             now = datetime.now(timezone.utc)
             cancel_vtec["start"] = now.strftime("%y%m%dT%H%MZ")
@@ -946,14 +1006,64 @@ class WarningsCog(commands.Cog):
             await self._backoff.failure(self.bot)
 
     def _parse_alert_response(self, content: bytes):
-        """Parse NWS JSON payload into an NWSAlertResponse, or return None on failure."""
-        try:
-            from models.nws import NWSAlertResponse
+        """Parse the NWS payload, one feature at a time.
 
-            return NWSAlertResponse.model_validate(_json.loads(content))
+        One malformed alert must not hide the others. Returns None only when the
+        payload itself is unusable.
+        """
+        try:
+            from models.nws import NWSAlertFeature, NWSAlertResponse
+
+            payload = _json.loads(content)
+            raw_features = payload.get("features", [])
+            if not isinstance(raw_features, list):
+                raise ValueError("features is not a list")
         except Exception as e:
-            logger.warning(f"JSON/Pydantic parse failed: {e}")
+            logger.warning(f"NWS alert payload unreadable: {e}")
             return None
+
+        response = NWSAlertResponse()
+        for raw in raw_features:
+            try:
+                response.features.append(NWSAlertFeature.model_validate(raw))
+            except Exception as e:
+                logger.warning(f"Skipping unreadable NWS alert: {e}")
+                try:
+                    response.unreadable_vtec.extend(raw["properties"]["parameters"]["VTEC"])
+                except Exception:
+                    pass
+        return response
+
+    @staticmethod
+    def _is_revision(stored: dict, delivered: dict, vtec: dict, feature, event: str) -> bool:
+        """Has a posted warning changed in a way its readers need to hear about?"""
+        props = feature.properties
+        prev_area = stored.get("area", "")
+        curr_area = props.areaDesc or ""
+        if (
+            prev_area
+            and curr_area
+            and _canonical_county_set(prev_area) != _canonical_county_set(curr_area)
+        ):
+            return True
+
+        old_end = _parse_vtec_end_ts(delivered.get("end") or "")
+        new_end = _parse_vtec_end_ts(vtec.get("end") or "")
+        if vtec["action"] == "EXT" and old_end and new_end and new_end > old_end:
+            return True
+
+        description = props.description or ""
+        params = props.parameters.model_dump() if props.parameters else {}
+        _, corrected, _, _ = get_warning_style(event, description, params, vtec=vtec)
+        confidence, _ = get_tornado_attributes(corrected, description, params)
+        severity = get_warning_severity(corrected, description, params)
+        # Escalations only: the two feeds word the same warning differently, and
+        # a lower reading is more likely a stale copy than a real downgrade.
+        rank = {"standard": 0, "considerable": 1, "pds": 1, "destructive": 2, "emergency": 2}
+        old_severity = stored.get("severity")
+        if old_severity and rank.get(severity or "", 0) > rank.get(old_severity, 0):
+            return True
+        return confidence == "observed" and stored.get("tornado_confidence") == "radar_indicated"
 
     async def _handle_disappeared_warnings(
         self,
@@ -1032,130 +1142,154 @@ class WarningsCog(commands.Cog):
         if alert_response is None:
             return
 
-        current_vtec_data = {}
+        current_vtec_data: dict = {}
         current_vtec_ids = set()
+        for raw_vtec in alert_response.unreadable_vtec:
+            parsed = parse_vtec(raw_vtec)
+            if parsed:
+                current_vtec_ids.add(parsed["vtec_id"])
 
         for feature in alert_response.features:
-            props = feature.properties
-            event = props.event
-            if event not in _WARNING_STYLE:
-                continue
-
-            vtec_list = props.parameters.VTEC if props.parameters else []
-            vtec_dict: Optional[dict] = None
-            for v in vtec_list:
-                parsed = parse_vtec(v)
-                if parsed:
-                    vtec_dict = parsed
-                    logger.debug(
-                        f"[WARN_VTEC] nws-api {event}: {parsed['vtec_id']} phenom={parsed.get('phenom')}"
-                    )
-                    # We prefer NEW for the initial tracking, but take any for metadata
-                    if parsed["action"] == "NEW":
-                        break
-            if not vtec_dict:
-                continue
-
-            issuance_id = vtec_dict["vtec_id"]
-            # Store the vtec dict so disappeared path can use it for graphics
-            current_vtec_data[issuance_id] = vtec_dict
-
-            # If it's in the poll at all, it hasn't disappeared.
-            if vtec_dict["action"] in ("NEW", "CON", "EXT", "UPG"):
-                current_vtec_ids.add(issuance_id)
-
-            # 1. Skip if we already processed this as cancelled in this session.
-            # This prevents mass-cancellation spam when the NWS index lags.
-            if issuance_id in self._cancelled_warnings:
-                continue
-
-            if issuance_id in self.bot.state.posted_warnings:
-                # Still active, ensures it stays in the active set
-                logger.debug(
-                    f"[WARN_SKIP] {issuance_id} already posted (action={vtec_dict['action']})"
-                )
-                if issuance_id not in self.bot.state.active_warnings:
-                    self.bot.state.active_warnings[issuance_id] = vtec_dict
-
-                # Check for area change (partial cancellation) on CON products
-                if vtec_dict["action"] == "CON":
-                    stored_info = self.bot.state.posted_warnings[issuance_id]
-                    prev_area = stored_info.get("area", "")
-                    curr_area = props.areaDesc or ""
-
-                    if (
-                        prev_area
-                        and curr_area
-                        and _canonical_county_set(prev_area) != _canonical_county_set(curr_area)
-                    ):
-                        # Area changed - likely a partial cancellation
-                        if issuance_id not in self._in_flight_vtecs:
-                            self._in_flight_vtecs.add(issuance_id)
-                            try:
-                                description = props.description or ""
-                                params = props.parameters.model_dump() if props.parameters else {}
-                                event_ch = await self._resolve_warning_channel(
-                                    event, vtec_phenom=vtec_dict.get("phenom")
-                                )
-                                if event_ch is None:
-                                    # No channel to post to (disabled/misconfigured), but
-                                    # still log confirmed tornadoes to /recenttornadoes —
-                                    # _post_warning (which normally does this) never runs.
-                                    await self._check_and_log_significant_event(
-                                        event, description, vtec_dict, params
-                                    )
-                                    continue
-                                await self._post_warning(
-                                    feature, event_ch, vtec_dict, event, is_update=True
-                                )
-
-                                # Update stored area so we don't spam updates for every poll
-                                _, corrected_event, _, _ = get_warning_style(
-                                    event, description, params, vtec=vtec_dict
-                                )
-                                tornado_confidence, tornado_severity = get_tornado_attributes(
-                                    corrected_event, description, params
-                                )
-                                severity = get_warning_severity(
-                                    corrected_event, description, params
-                                )
-                                await self.bot.state.add_posted_warning(
-                                    issuance_id,
-                                    stored_info["message_id"],
-                                    stored_info["channel_id"],
-                                    area=curr_area,
-                                    tornado_confidence=tornado_confidence,
-                                    tornado_severity=tornado_severity,
-                                    severity=severity,
-                                    raw_text=description,
-                                )
-                            finally:
-                                self._in_flight_vtecs.discard(issuance_id)
-                continue
-
-            # 2. If NOT in posted_warnings, we should post it!
-            # Check in-flight set to avoid racing with concurrent NWWS triggers
-            if issuance_id in self._in_flight_vtecs:
-                continue
-
-            # Final check of posted_warnings to be absolutely sure
-            if issuance_id in self.bot.state.posted_warnings:
-                continue
-
-            # Allow NEW, CON, EXT, and UPG to trigger initial discovery posts.
-            # This ensures we catch warnings issued while the bot was down/starting.
-            if vtec_dict["action"] not in ("NEW", "CON", "EXT", "UPG"):
-                continue
-
-            self._in_flight_vtecs.add(issuance_id)
-            t = asyncio.create_task(
-                self._discover_and_post_warning(issuance_id, feature, vtec_dict, event, props),
-                name=f"warn-discover-{issuance_id}",
-            )
-            t.add_done_callback(_log_task_exception)
+            try:
+                await self._process_feature(feature, current_vtec_ids, current_vtec_data)
+            except Exception as e:
+                logger.exception(f"Alert {feature.id} failed: {e}")
+                self._retry_next_poll()
 
         await self._handle_disappeared_warnings(current_vtec_ids, current_vtec_data)
+        self.last_api_success = time.time()
         self._backoff.success()
+
+    def _retry_next_poll(self) -> None:
+        """Forget the cache validators, so an unchanged feed is fetched and read again."""
+        self._validators = {"etag": "", "last_modified": ""}
+
+    async def _process_feature(self, feature, current_vtec_ids: set, current_vtec_data: dict):
+        props = feature.properties
+        event = props.event
+        if event not in _WARNING_STYLE:
+            return
+
+        vtec_list = (props.parameters.VTEC if props.parameters else None) or []
+        vtec_dict: Optional[dict] = None
+        for v in vtec_list:
+            parsed = parse_vtec(v)
+            if parsed:
+                vtec_dict = parsed
+                logger.debug(
+                    f"[WARN_VTEC] nws-api {event}: {parsed['vtec_id']} phenom={parsed.get('phenom')}"
+                )
+                # We prefer NEW for the initial tracking, but take any for metadata
+                if parsed["action"] == "NEW":
+                    break
+        if not vtec_dict:
+            return
+
+        issuance_id = vtec_dict["vtec_id"]
+        # Store the vtec dict so disappeared path can use it for graphics
+        # A partly cancelled warning has a CAN alert and a live one: keep the live one.
+        if vtec_dict["action"] not in ("CAN", "EXP") or issuance_id not in current_vtec_data:
+            current_vtec_data[issuance_id] = vtec_dict
+
+        if vtec_dict["action"] == "UPG":
+            if issuance_id in self.bot.state.active_warnings:
+                if await self._handle_cancellation(issuance_id, "Upgraded", vtec_dict):
+                    self.bot.state.active_warnings.pop(issuance_id, None)
+                else:
+                    current_vtec_ids.add(issuance_id)
+                    self._retry_next_poll()
+            return
+
+        # If it's in the poll at all, it hasn't disappeared.
+        if vtec_dict["action"] in ("NEW", "CON", "EXT", "EXA"):
+            current_vtec_ids.add(issuance_id)
+
+        # 1. Skip if we already processed this as cancelled in this session.
+        # This prevents mass-cancellation spam when the NWS index lags.
+        if issuance_id in self._cancelled_warnings:
+            return
+
+        if issuance_id in self.bot.state.posted_warnings:
+            # Still active, ensures it stays in the active set
+            logger.debug(f"[WARN_SKIP] {issuance_id} already posted (action={vtec_dict['action']})")
+            if issuance_id not in self.bot.state.active_warnings:
+                self.bot.state.active_warnings[issuance_id] = vtec_dict
+
+            stored_info = self.bot.state.posted_warnings[issuance_id]
+            delivered = self.bot.state.active_warnings.get(issuance_id) or {}
+            if (
+                vtec_dict["action"] not in ("CON", "EXT", "EXA")
+                or not stored_info
+                or issuance_id in self._in_flight_vtecs
+                or not self._is_revision(stored_info, delivered, vtec_dict, feature, event)
+            ):
+                return
+
+            self._in_flight_vtecs.add(issuance_id)
+            try:
+                description = props.description or ""
+                params = props.parameters.model_dump() if props.parameters else {}
+                event_ch = await self._resolve_warning_channel(
+                    event, vtec_phenom=vtec_dict.get("phenom")
+                )
+                if event_ch is None:
+                    # No channel to post to (disabled/misconfigured), but still
+                    # log confirmed tornadoes to /recenttornadoes; _post_warning
+                    # (which normally does this) never runs.
+                    await self._check_and_log_significant_event(
+                        event, description, vtec_dict, params
+                    )
+                    return
+                msg, _ = await self._post_warning(
+                    feature, event_ch, vtec_dict, event, is_update=True
+                )
+                if msg is None:
+                    # Not delivered, so not the new baseline: try again.
+                    self._retry_next_poll()
+                    return
+
+                _, corrected_event, _, _ = get_warning_style(
+                    event, description, params, vtec=vtec_dict
+                )
+                tornado_confidence, tornado_severity = get_tornado_attributes(
+                    corrected_event, description, params
+                )
+                severity = get_warning_severity(corrected_event, description, params)
+                self.bot.state.active_warnings[issuance_id] = vtec_dict
+                await self.bot.state.add_posted_warning(
+                    issuance_id,
+                    stored_info["message_id"],
+                    stored_info["channel_id"],
+                    area=props.areaDesc or "",
+                    tornado_confidence=tornado_confidence,
+                    tornado_severity=tornado_severity,
+                    severity=severity,
+                    raw_text=description,
+                )
+            finally:
+                self._in_flight_vtecs.discard(issuance_id)
+            return
+
+        # 2. If NOT in posted_warnings, we should post it!
+        # Check in-flight set to avoid racing with concurrent NWWS triggers
+        if issuance_id in self._in_flight_vtecs:
+            return
+
+        # Final check of posted_warnings to be absolutely sure
+        if issuance_id in self.bot.state.posted_warnings:
+            return
+
+        # Allow NEW, CON, EXT, and UPG to trigger initial discovery posts.
+        # This ensures we catch warnings issued while the bot was down/starting.
+        if vtec_dict["action"] not in ("NEW", "CON", "EXT", "EXA"):
+            return
+
+        self._in_flight_vtecs.add(issuance_id)
+        t = asyncio.create_task(
+            self._discover_and_post_warning(issuance_id, feature, vtec_dict, event, props),
+            name=f"warn-discover-{issuance_id}",
+        )
+        t.add_done_callback(_log_task_exception)
 
     async def _discover_and_post_warning(
         self,
@@ -1168,14 +1302,24 @@ class WarningsCog(commands.Cog):
         """Post a newly-discovered warning, bounded by _discover_sem for burst control."""
         async with self._discover_sem:
             try:
+                # Subscribers are told even when the channel cannot be posted to.
+                self._subscribe_once(
+                    vtec_dict,
+                    props.description or "",
+                    event,
+                    ugc_codes=(props.geocode.UGC or []) if props.geocode else [],
+                    geometry=feature.geometry,
+                )
                 async with self.bot.state.claim_posted_warning(issuance_id) as claim:
                     event_ch = await self._resolve_warning_channel(
                         event, vtec_phenom=vtec_dict.get("phenom")
                     )
                     if event_ch is None:
+                        self._retry_next_poll()
                         return
                     msg, area_desc = await self._post_warning(feature, event_ch, vtec_dict, event)
                     if msg is None:
+                        self._retry_next_poll()
                         return
 
                     self.bot.state.active_warnings[issuance_id] = vtec_dict
@@ -1211,6 +1355,7 @@ class WarningsCog(commands.Cog):
                         }
             except Exception as e:
                 logger.exception(f"Unhandled error discovering {issuance_id}: {e}")
+                self._retry_next_poll()
             finally:
                 self._in_flight_vtecs.discard(issuance_id)
 
@@ -1246,16 +1391,11 @@ class WarningsCog(commands.Cog):
             prev_area=prev_area,
         )
 
-        # Dispatch subscriptions for new issuances
-        if not is_update:
-            t = asyncio.create_task(
-                self._dispatch_subscriptions(vtec, description, event),
-                name=f"warn-subs-{vtec_id}",
-            )
-            t.add_done_callback(_log_task_exception)
-
         # Log significant events (tornadoes, hail, wind) to DB
-        await self._check_and_log_significant_event(event, description, vtec, params)
+        try:
+            await self._check_and_log_significant_event(event, description, vtec, params)
+        except Exception as e:
+            logger.exception(f"Could not log significant event {vtec_id}: {e}")
 
         embed = discord.Embed(
             title=f"{emoji} {display_event}",
