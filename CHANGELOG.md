@@ -5,9 +5,21 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- **Environment Canada statements are readable.** Areas, What, When and details are laid out, capitals are converted to sentence case and the reporting boilerplate is dropped.
 - **`/displaysetup` and `/status` show whether the bot can post.** `/displaysetup` lists every destination with its channel and any missing permission. `/status` has a Posting Channels field. A 5-minute check alerts once when a channel stops working, before a warning needs it, and again when access returns.
 
 ### Fixed
+- **Warning follow-ups are delivered.** A follow-up seen first is posted, one that arrives during a send waits for it, escalations and extensions post as updates, a failed update is retried, and a partly cancelled warning is no longer announced as cancelled. Upgrades say "upgrades", and ended warnings are not replayed.
+- **One malformed NWS alert no longer hides the rest.**
+- **Subscribers are matched by county code and alert geometry, and are told even when the channel cannot be posted to.**
+- **Tropical products from NWWS reach the tracker, older advisories no longer overwrite newer ones, and tracking is kept until the final notice is delivered.**
+- **Tornado watches are not labelled severe thunderstorm, and unrelated tornadoes are not merged into one record.**
+- **Radar rotation keeps the velocity cut, ranks only storms in range and says when velocity was missing.**
+- **Sounding CAPE and CIN split layers at buoyancy crossings, and shear, helicity and storm-relative flow show no value for layers the profile does not cover.**
+- **A non-ASCII character can no longer crash the warning polygon parser.**
+- **The IEM watchdog says whether it looks blocked or down, alerts once per outage and reports recovery.**
+- **Proxy credentials are masked in logs.**
+- **NWWS shows connected only once products arrive, with a correct queue depth and last-receipt times in `/status`.**
 - **Alerts raised outside `main.py` reach Discord.** `from main import send_bot_alert` loaded a second copy of the running script and failed, so permission, backoff and failover alerts were never sent. An unusable health channel now falls back to the developer and SPC channels, then the bot owner.
 - **Numbers reused in a new year are posted.** Watch, mesoscale discussion and sounding dedup keys carry the year from 2027. Warning dedup entries expire after 60 days; their rows are kept for statistics.
 
