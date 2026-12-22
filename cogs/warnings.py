@@ -473,6 +473,9 @@ class WarningsCog(commands.Cog):
         # (e.g. concurrent NWWS and IEMBot triggers).
         if vtec_id in self._in_flight_vtecs:
             return
+        # Resolving the channel yielded: the other feed may have posted it since.
+        if not is_update and vtec_id in self.bot.state.posted_warnings:
+            return
 
         self._in_flight_vtecs.add(vtec_id)
 

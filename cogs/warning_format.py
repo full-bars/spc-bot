@@ -15,6 +15,7 @@ from typing import List, Optional, Tuple
 
 import discord
 
+from utils.eccc_format import format_bulletin, is_environment_canada
 from utils.http import http_get_bytes, looks_like_error_page
 
 logger = logging.getLogger("spc_bot.warnings")
@@ -944,6 +945,12 @@ def build_concise_warning_text(
     vtec_link = _vtec_url(vtec)
     unix_ts = _vtec_unix_ts(vtec)
     linked_verb = f"[{action_verb} {display_event}]({vtec_link})"
+
+    if not feature and is_environment_canada(vtec.get("office", ""), raw_text or ""):
+        region, body = format_bulletin(raw_text)
+        if body:
+            where = f" for {region}" if region else ""
+            return f"{office} {linked_verb}{where}\n\n{body}\n\n[<t:{unix_ts}:R>]"
 
     # Period after area block for updates
     suffix = "." if is_update else ""
