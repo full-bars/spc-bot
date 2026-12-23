@@ -10,11 +10,13 @@ Utility functions for the sounding cog:
 import asyncio
 import io
 import logging
+import os
 import re
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from functools import partial
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import aiohttp
 import matplotlib
@@ -159,8 +161,6 @@ def _compute_params_text(clean_data: dict) -> Optional[str]:
 
     # ── Fallback: SoundPy/SHARPpy ─────────────────────────────────────
     if not thermo:
-        import os
-
         try:
             import sounderpy as spy
         except ImportError:
@@ -229,12 +229,9 @@ async def get_sounding_params_text(
             pass
 
     try:
-        from utils.worker_pool import get_sounding_executor
+        from utils.worker_pool import run_sounding_task
 
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            get_sounding_executor(), _compute_params_text, clean_data
-        )
+        result = await run_sounding_task(_compute_params_text, clean_data, timeout=30.0)
     except Exception as e:
         logger.debug(f"[SOUNDING] Failed to compute parameters for AI: {e}")
         return None
@@ -1496,27 +1493,24 @@ async def generate_plot(
     clean_data: dict,
     output_path: str,
     dark_mode: bool = False,
+    on_start: Optional[Callable[[], Awaitable[None]]] = None,
 ) -> bool:
     """Generate sounding plot headlessly. Returns True on success.
 
     Runs in a ProcessPoolExecutor worker so multiple plots can execute in
-    parallel without matplotlib thread-safety concerns.
+    parallel without matplotlib thread-safety concerns. Waits for a free
+    worker first; ``on_start`` is awaited once the plot begins.
     """
-    from utils.worker_pool import get_sounding_executor
+    from utils.worker_pool import run_sounding_task
 
-    loop = asyncio.get_running_loop()
+    # Draw under a private name, so two plots of the same sounding never
+    # overwrite each other and a half-written image is never posted.
+    draft = f"{output_path}_{uuid.uuid4().hex[:8]}"
     try:
-        # Wrap in wait_for to prevent infinite hangs in the subprocess
-        await asyncio.wait_for(
-            loop.run_in_executor(
-                get_sounding_executor(),
-                _plot_sync,
-                clean_data,
-                output_path,
-                dark_mode,
-            ),
-            timeout=60.0,
+        await run_sounding_task(
+            _plot_sync, clean_data, draft, dark_mode, timeout=60.0, on_start=on_start
         )
+        os.replace(draft + ".png", output_path + ".png")
         return True
     except asyncio.TimeoutError:
         logger.error(f"[SOUNDING] Plot generation timed out for {output_path}")

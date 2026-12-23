@@ -78,7 +78,6 @@ class RecorderCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.active_missions: Dict[str, VADRecordingMission] = {}
-        self.executor = get_executor()
 
         # Ensure directories exist
         os.makedirs(RECORDING_DIR, exist_ok=True)
@@ -205,7 +204,7 @@ class RecorderCog(commands.Cog):
                 output_path = os.path.join(mission.dir, f"{filename}.png")
                 frame_tasks.append(
                     loop.run_in_executor(
-                        self.executor,
+                        get_executor(),
                         self._render_frame_worker,
                         input_path,
                         output_path,
@@ -220,7 +219,7 @@ class RecorderCog(commands.Cog):
                 gif_path = os.path.join(ARCHIVE_DIR, gif_name)
 
                 await loop.run_in_executor(
-                    self.executor, self._make_gif_worker, frame_paths, gif_path
+                    get_executor(), self._make_gif_worker, frame_paths, gif_path
                 )
 
                 logger.info(f"Created evolution GIF: {gif_path}")
@@ -229,7 +228,7 @@ class RecorderCog(commands.Cog):
                 peak_srh = 0.0
                 try:
                     peak_srh = await loop.run_in_executor(
-                        self.executor, self._calc_srh_worker, mission.dir, files
+                        get_executor(), self._calc_srh_worker, mission.dir, files
                     )
                 except Exception as e:
                     logger.warning(f"Peak SRH calc failed: {e}")

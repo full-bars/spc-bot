@@ -17,7 +17,6 @@ async def test_finalize_mission_flow():
     mission.event_ids = {"event1"}
 
     # Mock the executor calls
-    cog.executor = MagicMock()
 
     # Mock os.listdir to return some files
     with patch("asyncio.get_running_loop") as mock_loop:

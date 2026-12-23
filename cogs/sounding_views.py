@@ -127,8 +127,6 @@ async def post_sounding(
     # Generate plot (only if we didn't hit the image cache above)
     time_label = f"{used_month}-{used_day}-{used_year} {used_hour}z"
 
-    from utils.worker_pool import get_sounding_semaphore
-
     # ── Fast placeholder first ─────────────────────────────────────────
     # Uses default thread executor (NOT hodo pool) where MetPy is available.
     fast_png = None
@@ -161,10 +159,8 @@ async def post_sounding(
         )
 
     # ── Full SounderPy plot ────────────────────────────────────────────
-    sem = get_sounding_semaphore()
-    async with sem:
-        output_path = _plot_path(station_id, used_year, used_month, used_day, used_hour, dark_mode)
-        success = await generate_plot(clean_data, output_path, dark_mode)
+    output_path = _plot_path(station_id, used_year, used_month, used_day, used_hour, dark_mode)
+    success = await generate_plot(clean_data, output_path, dark_mode)
 
     png_path = output_path + ".png"
     if success and os.path.exists(png_path):
@@ -645,42 +641,24 @@ class CombinedSoundingView(View):
                         )
                         return
 
-                    from utils.worker_pool import get_sounding_semaphore, sounding_queue_depth
-
-                    sem = get_sounding_semaphore()
-
-                    if sem.locked():
-                        pos = sounding_queue_depth() + 1
-                        queue_embed = discord.Embed(
-                            title="⌛ Plot Queued...",
-                            description=f"Sounding workers are currently busy. Your plot for **{p['airport']}** is at **position {pos}** in the queue. Please wait...",
-                            color=discord.Color.orange(),
-                        )
-                        await status_msg.edit(embed=queue_embed)
-
-                    async with sem:
-                        plotting_embed = discord.Embed(
-                            title="⏳ Generating Aircraft Profile...",
-                            description=f"Plotting **{p['airport']}**. This takes ~10 seconds.",
-                            color=discord.Color.blurple(),
-                        )
-                        await status_msg.edit(embed=plotting_embed)
-
-                        output_path = os.path.join(
-                            CACHE_DIR,
-                            f"acars_{p['airport']}_{p['year']}{p['month']}{p['day']}_{p['acars_hour']}z",
-                        )
-                        success = await generate_plot(clean_data, output_path, self.dark_mode)
-                        png_path = output_path + ".png"
-                        if not success or not os.path.exists(png_path):
-                            await status_msg.edit(
-                                embed=discord.Embed(
-                                    title="❌ Plot Failed",
-                                    description="Could not generate ACARS sounding plot.",
-                                    color=discord.Color.red(),
-                                )
+                    mode_suffix = "dark" if self.dark_mode else "light"
+                    output_path = os.path.join(
+                        CACHE_DIR,
+                        f"acars_{p['airport']}_{p['year']}{p['month']}{p['day']}_{p['acars_hour']}z_{mode_suffix}",
+                    )
+                    success = await _plot_with_status(
+                        clean_data, output_path, self.dark_mode, status_msg, p["airport"]
+                    )
+                    png_path = output_path + ".png"
+                    if not success or not os.path.exists(png_path):
+                        await status_msg.edit(
+                            embed=discord.Embed(
+                                title="❌ Plot Failed",
+                                description="Could not generate ACARS sounding plot.",
+                                color=discord.Color.red(),
                             )
-                            return
+                        )
+                        return
 
                     await status_msg.delete()
                     mode_label = "🌙 Dark" if self.dark_mode else "☀️ Light"
@@ -818,6 +796,31 @@ class SoundingPlotView(View):
         self.add_item(button)
 
 
+async def _plot_with_status(clean_data, output_path, dark_mode, status_msg, what) -> bool:
+    """Draw a plot and keep ``status_msg`` up to date while it waits and runs."""
+    from utils.worker_pool import get_sounding_semaphore, sounding_queue_depth
+
+    async def show(title: str, description: str, color: discord.Color) -> None:
+        try:
+            await status_msg.edit(
+                embed=discord.Embed(title=title, description=description, color=color)
+            )
+        except discord.HTTPException as e:
+            logger.debug(f"[SOUNDING] Could not update plot status: {e}")
+
+    async def started() -> None:
+        await show("⏳ Generating Plot...", f"Plotting **{what}**.", discord.Color.blurple())
+
+    if get_sounding_semaphore().locked():
+        await show(
+            "⌛ Plot Queued...",
+            f"Other plots are running. **{what}** is at **position "
+            f"{sounding_queue_depth() + 1}** in the queue.",
+            discord.Color.orange(),
+        )
+    return await generate_plot(clean_data, output_path, dark_mode, on_start=started)
+
+
 async def _post_from_clean_data(
     interaction,
     clean_data,
@@ -833,40 +836,15 @@ async def _post_from_clean_data(
 ):
     """Generate and post a sounding plot from clean_data."""
     label = f"{station_name} ({station_id})"
-    from utils.worker_pool import get_sounding_semaphore, sounding_queue_depth
-
-    sem = get_sounding_semaphore()
-
-    if sem.locked():
-        pos = sounding_queue_depth() + 1
-        logger.info(f"[SOUNDING] Queueing plot for {label} (Position: {pos})")
-        queue_embed = discord.Embed(
-            title="⌛ Plot Queued...",
-            description=f"Sounding workers are currently busy. Your plot for **{station_name}** is at **position {pos}** in the queue. Please wait...",
-            color=discord.Color.orange(),
-        )
-        try:
-            await status_msg.edit(embed=queue_embed)
-        except discord.HTTPException:
-            pass
-
-    async with sem:
-        logger.info(f"[SOUNDING] Starting plot for {label} (Semaphore acquired)")
-        plotting_embed = discord.Embed(
-            title="⏳ Generating Sounding Plot...",
-            description=f"Plotting **{station_name} ({station_id})** at **{month}-{day}-{year} {hour}z**.",
-            color=discord.Color.blurple(),
-        )
-        try:
-            await status_msg.edit(embed=plotting_embed)
-        except discord.HTTPException:
-            pass
-
-        output_path = os.path.join(CACHE_DIR, f"sounding_{station_id}_{year}{month}{day}_{hour}z")
-        success = await generate_plot(clean_data, output_path, dark_mode)
-        png_path = output_path + ".png"
-
-    logger.info(f"[SOUNDING] Plotting finished for {label} (Semaphore released)")
+    output_path = _plot_path(station_id, year, month, day, hour, dark_mode)
+    success = await _plot_with_status(
+        clean_data,
+        output_path,
+        dark_mode,
+        status_msg,
+        f"{label} at {month}-{day}-{year} {hour}z",
+    )
+    png_path = output_path + ".png"
 
     if not success or not os.path.exists(png_path):
         try:

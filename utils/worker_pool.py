@@ -6,8 +6,12 @@ to prevent long-running soundings from blocking rapid-fire radar updates.
 
 import asyncio
 import concurrent.futures
+import logging
 import multiprocessing
-from typing import Optional
+from concurrent.futures.process import BrokenProcessPool
+from typing import Any, Awaitable, Callable, Optional
+
+logger = logging.getLogger("spc_bot")
 
 _HODO_EXECUTOR: Optional[concurrent.futures.ProcessPoolExecutor] = None
 _SOUNDING_EXECUTOR: Optional[concurrent.futures.ProcessPoolExecutor] = None
@@ -63,9 +67,18 @@ def _worker_init():
         _sys.stdout = _stdout
 
 
+def _is_broken(executor: Optional[concurrent.futures.ProcessPoolExecutor]) -> bool:
+    """True once a worker has died. Python never repairs such a pool: every
+    later submit raises BrokenProcessPool."""
+    return bool(getattr(executor, "_broken", False))
+
+
 def get_hodo_executor() -> concurrent.futures.ProcessPoolExecutor:
     """Get or create the executor dedicated to fast radar/hodograph plots."""
     global _HODO_EXECUTOR
+    if _is_broken(_HODO_EXECUTOR):
+        logger.warning("A hodograph worker died, starting a new pool")
+        _HODO_EXECUTOR = None
     if _HODO_EXECUTOR is None:
         import logging as _logging
 
@@ -98,6 +111,9 @@ def prefork_sounding_executor() -> None:
 def get_sounding_executor() -> concurrent.futures.ProcessPoolExecutor:
     """Get or create the executor dedicated to heavy sounding plots."""
     global _SOUNDING_EXECUTOR
+    if _is_broken(_SOUNDING_EXECUTOR):
+        logger.warning("A sounding worker died, starting a new pool")
+        _SOUNDING_EXECUTOR = None
     if _SOUNDING_EXECUTOR is None:
         import logging as _logging
 
@@ -127,6 +143,50 @@ def sounding_queue_depth() -> int:
     if hasattr(sem, "_waiters") and sem._waiters is not None:
         return len(sem._waiters)
     return 0
+
+
+def _discard_sounding_executor(executor) -> None:
+    """Drop a pool and kill its workers. Other plots running in it fail with
+    BrokenProcessPool and are retried by run_sounding_task."""
+    global _SOUNDING_EXECUTOR
+    if _SOUNDING_EXECUTOR is executor:
+        _SOUNDING_EXECUTOR = None
+    if executor is None:
+        return
+    procs = list((getattr(executor, "_processes", None) or {}).values())
+    executor.shutdown(wait=False)
+    for proc in procs:
+        proc.kill()
+
+
+async def run_sounding_task(
+    fn: Callable,
+    *args: Any,
+    timeout: float,
+    on_start: Optional[Callable[[], Awaitable[None]]] = None,
+) -> Any:
+    """Run ``fn(*args)`` in the sounding pool.
+
+    Waits for a free slot first, so ``timeout`` covers only the work itself.
+    ``on_start`` is awaited when the slot is taken. A dead worker is replaced
+    and the task tried once more. A task that runs over ``timeout`` has its
+    pool replaced, because Python cannot stop a single running worker.
+    """
+    loop = asyncio.get_running_loop()
+    async with get_sounding_semaphore():
+        if on_start is not None:
+            await on_start()
+        for last_try in (False, True):
+            executor = get_sounding_executor()
+            try:
+                return await asyncio.wait_for(loop.run_in_executor(executor, fn, *args), timeout)
+            except BrokenProcessPool:
+                _discard_sounding_executor(executor)
+                if last_try:
+                    raise
+            except asyncio.TimeoutError:
+                _discard_sounding_executor(executor)
+                raise
 
 
 def get_executor() -> concurrent.futures.ProcessPoolExecutor:
