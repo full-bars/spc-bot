@@ -105,3 +105,12 @@ class TestGenerateHodograph:
         call_kwargs = interaction.followup.send.call_args
         assert call_kwargs.kwargs.get("ephemeral") is True
         assert "not generated" in call_kwargs.args[0]
+
+
+async def test_cancelled_background_task_is_ignored():
+    from cogs.hodograph import _log_task_exception
+
+    task = asyncio.ensure_future(asyncio.sleep(60))
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    _log_task_exception(task)  # must not raise

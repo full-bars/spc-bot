@@ -232,7 +232,7 @@ async def get_sounding_params_text(
     try:
         from utils.worker_pool import run_sounding_task
 
-        result = await run_sounding_task(_compute_params_text, clean_data, timeout=30.0)
+        result = await run_sounding_task(_compute_params_text, clean_data, timeout=60.0)
     except Exception as e:
         logger.debug(f"[SOUNDING] Failed to compute parameters for AI: {e}")
         return None
@@ -898,7 +898,9 @@ async def _latest_acars_profiles(
             logger.debug(f"[ACARS] No profiles for {dt:%Y-%m-%d %H}z: {e}")
             return ""
 
-    coords, *pages = await asyncio.gather(get_metar_coords(), *[listing(dt) for dt in hours])
+    coords, pages = await asyncio.gather(
+        get_metar_coords(), asyncio.gather(*[listing(dt) for dt in hours])
+    )
     results = []
     seen_airports: set[str] = set()
     for dt, page in zip(hours, pages):

@@ -642,7 +642,7 @@ class SoundingCog(commands.Cog):
         # Utilize per-hour data cached by prewarm_soundings_for_md
         available = await asyncio.gather(
             *[
-                get_available_sounding_times_iem(s.get("icao") or s.get("wmo"), hours_back=24)
+                get_available_sounding_times_iem(s.get("icao") or s.get("wmo") or "", hours_back=24)
                 for s in verified
             ]
         )

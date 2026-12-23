@@ -22,7 +22,7 @@ logger = logging.getLogger("spc_bot")
 def _log_task_exception(task: asyncio.Task) -> None:
     try:
         exc = task.exception()
-    except (asyncio.CancelError, RuntimeError):
+    except (asyncio.CancelledError, RuntimeError):
         return
     if exc:
         logger.error("Background task failed", exc_info=exc)
@@ -265,7 +265,9 @@ async def generate_hodogif(
         except Exception:
             logger.exception("[HODO] Surface wind lookup failed for GIF %s", site)
 
-        params_list = [compute_parameters(v, "right-mover") for v in vads]
+        params_list = await asyncio.to_thread(
+            lambda: [compute_parameters(v, "right-mover") for v in vads]
+        )
 
         executor = get_hodo_executor()
         loop = asyncio.get_running_loop()
