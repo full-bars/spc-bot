@@ -8,6 +8,7 @@ Utility functions for the sounding cog:
 """
 
 import asyncio
+import contextlib
 import io
 import logging
 import os
@@ -98,10 +99,11 @@ async def get_raob_stations() -> pd.DataFrame:
 
 def _compute_params_text(clean_data: dict) -> Optional[str]:
     """Worker function — runs in a process pool.  Extracts thermodynamic and
-    kinematic parameters either via the Rust kernel (fast path, <1 ms) or
-    SoundPy/SHARPpy (fallback, 1-5 s)."""
+    kinematic parameters with the Rust kernel, plus the composites only
+    SounderPy/SHARPpy computes (STP, SCP, DCAPE, ..., 1-5 s)."""
 
-    def _fmt_val(val, unit=""):
+    def _fmt_val(val, unit="", digits=0):
+        val = getattr(val, "magnitude", val)
         if val is None:
             return "N/A"
         if hasattr(val, "mask") and val.mask:
@@ -110,13 +112,15 @@ def _compute_params_text(clean_data: dict) -> Optional[str]:
             return "N/A"
         try:
             if isinstance(val, (int, float)):
-                return f"{float(val):.0f}" + (f" {unit}" if unit else "")
+                if not np.isfinite(val):
+                    return "N/A"
+                return f"{float(val):.{digits}f}" + (f" {unit}" if unit else "")
             return str(val)
         except (ValueError, TypeError):
             return "N/A"
 
-    thermo: Optional[dict] = {}
-    kinematics: Optional[dict] = {}
+    thermo: dict = {}
+    kinematics: dict = {}
 
     # ── Fast path: try the Rust kernel ─────────────────────────────────
     try:
@@ -155,31 +159,24 @@ def _compute_params_text(clean_data: dict) -> Optional[str]:
                 "srh_0_to_3000": result.get("srh_0_to_3000"),
             }
             logger.debug("[SOUNDING] Rust thermo params computed")
-    except Exception:
-        thermo = None
-        kinematics = None
+    except Exception as e:
+        logger.debug(f"[SOUNDING] Rust thermo params failed: {e}")
 
-    # ── Fallback: SoundPy/SHARPpy ─────────────────────────────────────
-    if not thermo:
-        try:
-            import sounderpy as spy
-        except ImportError:
+    # ── SounderPy/SHARPpy: composites the Rust kernel does not compute, or
+    # everything when the kernel failed ───────────────────────────────
+    try:
+        import sounderpy as spy
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            params = spy.sounding_params(clean_data).calc()
+        # Kernel values win even when empty: that means the profile does not
+        # reach the layer, and SounderPy may extrapolate there.
+        thermo = {**params["thermo"], **thermo}
+        kinematics = {**params["kinem"], **kinematics}
+    except Exception as e:
+        logger.warning(f"[SOUNDING] SounderPy parameters failed: {type(e).__name__}: {e}")
+        if not thermo:
             return None
-
-        with open(os.devnull, "w") as devnull:
-            old_stdout = sys.stdout
-            sys.stdout = devnull
-            try:
-                params = spy.sounding_params(clean_data).calc()
-            finally:
-                sys.stdout = old_stdout
-
-        thermo = params[1] or {}
-        kinematics = params[2] or {}
-
-    # Both are guaranteed non-None here: the try path assigns dicts, and the
-    # fallback above defaults to {} on a failed computation.
-    assert thermo is not None and kinematics is not None
 
     summary = "SOUNDING PARAMETERS:\n\n"
     summary += "--- THERMODYNAMICS ---\n"
@@ -195,17 +192,19 @@ def _compute_params_text(clean_data: dict) -> Optional[str]:
     summary += f"MUECAPE: {_fmt_val(thermo.get('mu_ecape'), 'J/kg')}\n"
     summary += f"SB LCL Pressure: {_fmt_val(thermo.get('sb_lcl_p'), 'hPa')} | "
     summary += f"SB LFC Pressure: {_fmt_val(thermo.get('sb_lfc_p'), 'hPa')}\n"
-    summary += f"Lapse Rate (0-3km): {_fmt_val(thermo.get('lr_03km'), 'K/km')} | "
-    summary += f"Lapse Rate (3-6km): {_fmt_val(thermo.get('lr_36km'), 'K/km')}\n\n"
+    summary += f"Lapse Rate (0-3km): {_fmt_val(thermo.get('lr_03km'), 'K/km', 1)} | "
+    summary += f"Lapse Rate (3-6km): {_fmt_val(thermo.get('lr_36km'), 'K/km', 1)}\n\n"
 
     summary += "--- KINEMATICS ---\n"
-    summary += f"Effective Inflow Layer (EIL): {_fmt_val(kinematics.get('eil_z'), 'mb')}\n"
+    eil = [_fmt_val(edge) for edge in kinematics.get("eil_z") or ()]
+    eil_text = f"{eil[0]}-{eil[1]} m AGL" if len(eil) == 2 and "N/A" not in eil else "N/A"
+    summary += f"Effective Inflow Layer (EIL): {eil_text}\n"
     summary += f"Bulk Shear (0-1km): {_fmt_val(kinematics.get('shear_0_to_1000'), 'kts')} | "
     summary += f"Bulk Shear (0-6km): {_fmt_val(kinematics.get('shear_0_to_6000'), 'kts')}\n"
     summary += f"SRH (0-1km): {_fmt_val(kinematics.get('srh_0_to_1000'), 'm²/s²')} | "
     summary += f"SRH (0-3km): {_fmt_val(kinematics.get('srh_0_to_3000'), 'm²/s²')}\n"
-    summary += f"STP (Effective): {_fmt_val(kinematics.get('eil_stp'))} | "
-    summary += f"SCP: {_fmt_val(kinematics.get('eil_scp'))}\n"
+    summary += f"STP (Effective): {_fmt_val(kinematics.get('eil_stp'), digits=1)} | "
+    summary += f"SCP: {_fmt_val(kinematics.get('eil_scp'), digits=1)}\n"
 
     return summary
 
@@ -467,7 +466,7 @@ async def get_watch_area_centroid(affected_zones: list) -> tuple[float, float] |
 async def get_md_area_centroid(raw_text: str) -> tuple[float, float] | None:
     """
     Parse the LAT...LON block from SPC MD text and return the centroid.
-    Format is 8-digit pairs: DDMMDDMM...
+    Each 8-digit group is latitude then longitude in hundredths of a degree.
     """
     m = re.search(r"LAT\.\.\.LON\s+((?:\d{8}\s*)+)", raw_text, re.MULTILINE)
     if not m:
@@ -482,21 +481,18 @@ async def get_md_area_centroid(raw_text: str) -> tuple[float, float] | None:
         if len(part) < 8:
             continue
         try:
-            # Format: DDMMDDMM (LatDDMM LonDDMM)
-            # SPC lons are often 3 digits if > 100, but in this block
-            # they are usually 4 digits (e.g. 9845 means -98.45)
             lat_raw = int(part[:4])
             lon_raw = int(part[4:])
 
             lat = lat_raw / 100.0
             lon = lon_raw / 100.0
 
-            # Central/Western US lons are negative
-            if lon > 0:
-                lon = -lon
+            # SPC drops the leading 1 west of 100W: 0180 is 101.80W.
+            if lon < 50:
+                lon += 100
 
             lats.append(lat)
-            lons.append(lon)
+            lons.append(-lon)
         except Exception as e:
             logger.debug(f"[CENTROID] Coordinate parse failed for part {part!r}: {e}")
             continue
@@ -569,15 +565,23 @@ def _iem_to_clean_data(
 
     # Per-level QC — reject physically implausible values that cause jagged
     # hodographs or downstream plot crashes (issue #87).
-    levels = [lv for lv in profile if _iem_level_is_valid(lv)]
+    levels = []
+    for lv in profile or []:
+        has_wind = lv.get("drct") is not None and lv.get("sknt") is not None
+        # IEM reports most significant temperature levels without a wind. They
+        # carry the inversions and moist layers, so check them as if calm here
+        # and fill the wind in from the levels around them below.
+        if _iem_level_is_valid(lv if has_wind else {**lv, "drct": 0, "sknt": 0}):
+            levels.append({**lv, "has_wind": has_wind})
 
-    if not levels:
+    if not any(lv["has_wind"] for lv in levels):
         return None
 
     # Sort by pressure descending (surface → top) and dedupe near-duplicate
     # pressures. IEM sometimes returns multiple wind vectors at the same
     # pressure, which produces starburst hodograph artifacts.
-    levels.sort(key=lambda lv: float(lv["pres"]), reverse=True)
+    # Among equal pressures the level with a wind comes first and is kept.
+    levels.sort(key=lambda lv: (-float(lv["pres"]), not lv["has_wind"]))
     deduped = []
     last_p = None
     for lv in levels:
@@ -586,7 +590,15 @@ def _iem_to_clean_data(
             continue
         deduped.append(lv)
         last_p = p
-    levels = deduped
+    # Wind and height can be interpolated between reported values, not beyond.
+    wind_p = [float(lv["pres"]) for lv in deduped if lv["has_wind"]]
+    hght_p = [float(lv["pres"]) for lv in deduped if lv.get("hght") is not None]
+    if not hght_p:
+        return None
+    bottom, top = min(wind_p[0], hght_p[0]), max(wind_p[-1], hght_p[-1])
+    levels = [lv for lv in deduped if top <= float(lv["pres"]) <= bottom]
+    if not levels:
+        return None
 
     if len(levels) < raw_count:
         logger.debug(
@@ -594,15 +606,25 @@ def _iem_to_clean_data(
         )
 
     pres = np.array([lv["pres"] for lv in levels], dtype=float)
-    hght = np.array([lv.get("hght") or 0 for lv in levels], dtype=float)
     tmpc = np.array([lv["tmpc"] for lv in levels], dtype=float)
     dwpc = np.array([lv["dwpc"] for lv in levels], dtype=float)
 
+    # np.interp needs rising x, and height is close to linear in log pressure.
+    depth = -np.log(pres)
+    reported_hght = [lv for lv in deduped if lv.get("hght") is not None]
+    hght = np.interp(
+        depth,
+        [-np.log(float(lv["pres"])) for lv in reported_hght],
+        [float(lv["hght"]) for lv in reported_hght],
+    )
+
     # Convert wind direction/speed to u/v components
-    drct = np.array([lv["drct"] for lv in levels], dtype=float)
-    sknt = np.array([lv["sknt"] for lv in levels], dtype=float)
-    u = -sknt * np.sin(np.deg2rad(drct))
-    v = -sknt * np.cos(np.deg2rad(drct))
+    reported_wind = [lv for lv in deduped if lv["has_wind"]]
+    wind_depth = [-np.log(float(lv["pres"])) for lv in reported_wind]
+    drct = np.array([lv["drct"] for lv in reported_wind], dtype=float)
+    sknt = np.array([lv["sknt"] for lv in reported_wind], dtype=float)
+    u = np.interp(depth, wind_depth, -sknt * np.sin(np.deg2rad(drct)))
+    v = np.interp(depth, wind_depth, -sknt * np.cos(np.deg2rad(drct)))
 
     # Parse valid time
     try:
@@ -637,6 +659,7 @@ def _iem_to_clean_data(
             "site-latlon": [lat, lon],
             "site-elv": str(int(elev)) if pd.notna(elev) else "0",
             "source": "RAOB OBSERVED (IEM)",
+            "wind-pressures": wind_p,
             "model": "no-model",
             "fcst-hour": "no-fcst-hour",
             "run-time": run_time,
@@ -988,6 +1011,17 @@ async def get_acars_profiles_in_polygon(
     return results
 
 
+def _fsl_valid_time(text: str) -> Optional[datetime]:
+    """Valid time from the FSL header line: type, hour, day, month name, year."""
+    m = re.search(r"^\s*\d+\s+(\d{1,2})\s+(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})\s*$", text, re.M)
+    if not m:
+        return None
+    try:
+        return datetime.strptime(" ".join(m.groups()), "%H %d %b %Y")
+    except ValueError:
+        return None
+
+
 def _fsl_to_clean_data(
     text: str,
     station_id: str,
@@ -1001,7 +1035,9 @@ def _fsl_to_clean_data(
     lines = text.splitlines()
     levels = []
 
-    # FSL format data lines (Type 4, 5, 6) have 7 fields:
+    surface_p = None
+
+    # FSL format data lines (4 mandatory, 5 significant, 6 wind, 9 surface) have 7 fields:
     # Type, Pressure (1/10 mb), Height (m), Temp (1/10 C), Dewpt (1/10 C), Wind Dir (deg), Wind Spd (kt)
     for line in lines:
         parts = line.split()
@@ -1009,7 +1045,7 @@ def _fsl_to_clean_data(
             continue
         try:
             ltype = int(parts[0])
-            if ltype not in (4, 5, 6):
+            if ltype not in (4, 5, 6, 9):
                 continue
 
             p_raw = int(parts[1])
@@ -1021,6 +1057,8 @@ def _fsl_to_clean_data(
 
             if p_raw == 99999 or z_raw == 99999:
                 continue
+            if ltype == 9:
+                surface_p = p_raw / 10.0
 
             levels.append(
                 {
@@ -1034,6 +1072,10 @@ def _fsl_to_clean_data(
             )
         except (ValueError, IndexError):
             continue
+
+    if surface_p is not None:
+        # Mandatory levels are listed even when they are below the ground.
+        levels = [lv for lv in levels if lv["pres"] <= surface_p]
 
     if not levels:
         return None
@@ -1131,6 +1173,13 @@ async def fetch_gsl_sounding(
 
         text = await http_get_text(url, retries=1, timeout=15)
         if not text or "No data available" in text:
+            return None
+
+        # The server may answer with its latest sounding instead of ours.
+        valid = _fsl_valid_time(text)
+        wanted = datetime(int(year), int(month), int(day), int(hour))
+        if valid is not None and abs(valid - wanted) > timedelta(hours=1):
+            logger.debug(f"[GSL] {station_id}: asked for {wanted}, got {valid}")
             return None
 
         clean = _fsl_to_clean_data(
@@ -1397,11 +1446,13 @@ def sounding_quality_warning(data: Optional[dict]) -> Optional[str]:
         p_vals = np.asarray(getattr(data["p"], "magnitude", data["p"]), dtype=float)
 
         finite_wind = np.isfinite(u_vals) & np.isfinite(v_vals) & np.isfinite(p_vals)
-        n_wind = int(finite_wind.sum())
+        # Judge the reported winds, not the ones interpolated between them.
+        reported = data.get("site_info", {}).get("wind-pressures")
+        wind_p = np.asarray(reported, dtype=float) if reported else p_vals[finite_wind]
+        n_wind = wind_p.size
         if n_wind < 8:
             return f"⚠️ Low-quality data: only {n_wind} valid wind levels — hodograph may be sparse."
 
-        wind_p = p_vals[finite_wind]
         span = float(wind_p.max() - wind_p.min())
         if span < 300.0:
             return f"⚠️ Low-quality data: wind coverage only spans {span:.0f} hPa — hodograph may be shallow."
@@ -1556,11 +1607,9 @@ def _plot_skewt_fast(clean_data: dict, output_path: str, dark_mode: bool):
 
     import numpy as np
 
-    p = np.array([v for v in clean_data["p"].m if not np.isnan(v)])
-    t_arr = np.array([v.m for v in clean_data["T"] if not np.isnan(v.m)])
-    td_arr = np.array([v.m for v in clean_data["Td"] if not np.isnan(v.m)])
-    u_arr = np.array([v.m for v in clean_data["u"] if not np.isnan(v.m)])
-    v_arr = np.array([v.m for v in clean_data["v"] if not np.isnan(v.m)])
+    p, t_arr, td_arr, u_arr, v_arr = (
+        np.asarray(clean_data[key].m, dtype=float) for key in ("p", "T", "Td", "u", "v")
+    )
 
     fig = plt.figure(figsize=(7, 7))
     skew = SkewT(fig, rotation=45)
@@ -1570,9 +1619,10 @@ def _plot_skewt_fast(clean_data: dict, output_path: str, dark_mode: bool):
     skew.plot(p * units.hPa, t_arr * units.degC, "r", linewidth=2, label="T")
     skew.plot(p * units.hPa, td_arr * units.degC, "g", linewidth=2, label="Td")
 
-    barb_p = p[::2]
-    barb_u = u_arr[::2]
-    barb_v = v_arr[::2]
+    has_wind = np.isfinite(p) & np.isfinite(u_arr) & np.isfinite(v_arr)
+    barb_p = p[has_wind][::2]
+    barb_u = u_arr[has_wind][::2]
+    barb_v = v_arr[has_wind][::2]
     if len(barb_p) > 1:
         skew.plot_barbs(barb_p * units.hPa, barb_u * units.knots, barb_v * units.knots)
 

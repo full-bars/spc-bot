@@ -251,18 +251,18 @@ class TestMultiSourceSounding:
     1      100  12345  KILX  72433  40.15N  89.33W    180  1200
     2     2026      5      1     12      0      0      0      0
     3      KILX   72433  99999
-    4   10000     180    154     82    260     25
+    9   10000     180    154     82    260     25
+    4   10100     100  99999  99999  99999  99999
     5    9250     762    120     70    270     35
     6    8500    1450     80     40    280     40
     7    7000    3100     -2    -50    290     50
     8    5000    5800    -15    -250    300     60
-    9    4000    7500    -25    -350    310     70
 """
         out = _fsl_to_clean_data(
             sample_fsl, "KILX", "Lincoln", 40.15, -89.33, 180, ["2026", "05", "01", "12:00"]
         )
         assert out is not None
-        assert len(out["p"]) == 3  # Mandatory + Significant thermo
+        assert len(out["p"]) == 3  # surface + mandatory + significant; below ground dropped
         assert out["site_info"]["source"] == "RAOB OBSERVED (GSL)"
         assert out["p"][0].magnitude == 1000.0
         assert out["T"][0].magnitude == 15.4

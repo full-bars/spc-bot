@@ -55,8 +55,8 @@ async def test_set_user_dark_mode(isolated_db):
 
 
 def _fake_sounding_params(thermo, kinematics):
-    """Patch sounderpy.sounding_params(...).calc() to return (_, thermo, kin)."""
-    calc = MagicMock(return_value=[None, thermo, kinematics])
+    """Patch sounderpy.sounding_params(...).calc() to return its groups of values."""
+    calc = MagicMock(return_value={"thermo": thermo, "kinem": kinematics})
     sp = MagicMock()
     sp.calc.return_value = calc.return_value
     sp.calc = calc
@@ -81,7 +81,7 @@ def test_compute_params_text_formats_values():
         "lr_36km": None,
     }
     kinematics = {
-        "eil_z": 800,
+        "eil_z": [0.0, 800.0],
         "shear_0_to_1000": 35,
         "shear_0_to_6000": None,
         "srh_0_to_1000": np.ma.array([1.0], mask=[True])[0],
@@ -104,15 +104,15 @@ def test_compute_params_text_formats_values():
     assert "MUECAPE: N/A" in summary
     assert "SB LCL Pressure: 900 hPa" in summary
     assert "SB LFC Pressure: N/A" in summary
-    assert "Lapse Rate (0-3km): 7 K/km" in summary
+    assert "Lapse Rate (0-3km): 7.2 K/km" in summary
     assert "Lapse Rate (3-6km): N/A" in summary
-    assert "Effective Inflow Layer (EIL): 800 mb" in summary
+    assert "Effective Inflow Layer (EIL): 0-800 m AGL" in summary
     assert "Bulk Shear (0-1km): 35 kts" in summary
     assert "Bulk Shear (0-6km): N/A" in summary
     assert "SRH (0-1km): N/A" in summary  # masked
     assert "SRH (0-3km): 150 m²/s²" in summary
-    assert "STP (Effective): 2" in summary
-    assert "SCP: 1" in summary
+    assert "STP (Effective): 2.5" in summary
+    assert "SCP: 1.2" in summary
 
 
 def test_compute_params_text_sounderpy_import_error():
