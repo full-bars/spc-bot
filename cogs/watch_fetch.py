@@ -23,9 +23,10 @@ logger = logging.getLogger("spc_bot")
 # Hoisted patterns — VTEC is scanned in a loop over every active feature,
 # so caching the compiled form measurably helps on large NWS payloads.
 _VTEC_RE = re.compile(
-    r"/O\.[^.]+\.[A-Z]{4}\.(SV|TO)\.A\.(\d{4})\.",
+    r"/O\.([^.]+)\.[A-Z]{4}\.(SV|TO)\.A\.(\d{4})\.",
     re.IGNORECASE,
 )
+_ENDED_ACTIONS = {"CAN", "EXP", "UPG"}
 _WW_HREF_RE = re.compile(r'href="[^"]*ww(\d+)\.html"', re.IGNORECASE)
 _TORNADO_WATCH_RE = re.compile(r"Tornado Watch Number", re.IGNORECASE)
 
@@ -121,7 +122,7 @@ async def fetch_active_watches_nws() -> Optional[Dict[str, dict]]:
             m = _VTEC_RE.search(vtec)
             if not m:
                 continue
-            watch_num = m.group(2).zfill(4)
+            watch_num = m.group(3).zfill(4)
             if valid_etns and watch_num not in valid_etns:
                 # The SPC index page is CONUS-centric and may not list watches
                 # that are active on the NWS API but not yet indexed (e.g.
@@ -141,8 +142,12 @@ async def fetch_active_watches_nws() -> Optional[Dict[str, dict]]:
                         f"({watch_page_url} did not return 200)"
                     )
                     continue
-            wtype = "TORNADO" if m.group(1).upper() == "TO" else "SVR"
+            wtype = "TORNADO" if m.group(2).upper() == "TO" else "SVR"
+            # Each NWS office sends its own alert for its part of the watch.
+            zones = [] if m.group(1).upper() in _ENDED_ACTIONS else props.get("affectedZones", [])
             if watch_num in result:
+                merged = result[watch_num]["affected_zones"]
+                merged.extend(z for z in zones if z not in merged)
                 break
             expires_dt = None
             if expires_str:
@@ -151,11 +156,10 @@ async def fetch_active_watches_nws() -> Optional[Dict[str, dict]]:
                 except (ValueError, TypeError) as e:
                     logger.debug(f"Could not parse expires {expires_str!r}: {e}")
 
-            affected_zones = props.get("affectedZones", [])
             result[watch_num] = {
                 "type": wtype,
                 "expires": expires_dt,
-                "affected_zones": affected_zones,
+                "affected_zones": list(zones),
             }
 
     # 4. Save to persistent state

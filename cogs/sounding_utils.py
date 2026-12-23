@@ -24,6 +24,7 @@ import matplotlib
 import numpy as np
 import pandas as pd
 from metpy.units import units
+from shapely.geometry import shape
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402  # must follow matplotlib.use()
@@ -429,38 +430,41 @@ def get_recent_sounding_times(n: int = 4) -> list[tuple[str, str, str, str]]:
     return times
 
 
+# Enough counties to place the centre of a watch within a few kilometres.
+MAX_CENTROID_ZONES = 24
+
+
 async def get_watch_area_centroid(affected_zones: list) -> tuple[float, float] | None:
     """
     Fetch zone polygons from NWS and return the centroid of the watch area.
     Returns (lat, lon) or None on failure.
+
+    The zones are listed office by office, so a large watch is sampled evenly
+    along the list. Every zone counts once, however detailed its border is.
     """
-    all_lats = []
-    all_lons = []
+    count = min(len(affected_zones), MAX_CENTROID_ZONES)
+    sample = [affected_zones[i * len(affected_zones) // count] for i in range(count)]
+    semaphore = asyncio.Semaphore(6)
 
-    async with aiohttp.ClientSession(headers={"User-Agent": "spc-bot-sounding/1.0"}) as session:
-        for zone_url in affected_zones[:10]:  # cap at 10 zones
-            try:
-                async with session.get(zone_url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                    data = await resp.json()
-                geometry = data.get("geometry")
-                if not geometry:
-                    continue
-                coords = geometry.get("coordinates", [])
-                if geometry["type"] == "Polygon":
-                    for lon, lat in coords[0]:
-                        all_lats.append(lat)
-                        all_lons.append(lon)
-                elif geometry["type"] == "MultiPolygon":
-                    for polygon in coords:
-                        for lon, lat in polygon[0]:
-                            all_lats.append(lat)
-                            all_lons.append(lon)
-            except Exception as e:
-                logger.warning(f"[SOUNDING] Zone fetch failed for {zone_url}: {e}")
+    async def zone_center(zone_url: str) -> Optional[tuple[float, float]]:
+        try:
+            async with semaphore:
+                data = await http_get_json(zone_url, retries=1, timeout=5)
+            if not data or not data.get("geometry"):
+                return None
+            center = shape(data["geometry"]).centroid
+            return center.y, center.x
+        except Exception as e:
+            logger.warning(f"[SOUNDING] Zone fetch failed for {zone_url}: {e}")
+            return None
 
-    if not all_lats:
+    centers = [c for c in await asyncio.gather(*[zone_center(z) for z in sample]) if c]
+    if not centers:
         return None
-    return sum(all_lats) / len(all_lats), sum(all_lons) / len(all_lons)
+    return (
+        sum(lat for lat, _ in centers) / len(centers),
+        sum(lon for _, lon in centers) / len(centers),
+    )
 
 
 async def get_md_area_centroid(raw_text: str) -> tuple[float, float] | None:

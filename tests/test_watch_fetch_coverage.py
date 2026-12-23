@@ -327,3 +327,27 @@ async def test_fetch_watch_details_iem_fallback_when_spc_down():
     assert text_summary == "IEM summary text"
     assert probs is None
     assert is_pds is False
+
+
+async def test_fetch_active_watches_nws_merges_every_office(isolated_db):
+    _reset_last_parsed()
+
+    def alert(action, office, zones):
+        vtec = f"/O.{action}.{office}.TO.A.1234.260810T2000Z-260810T2100Z/"
+        return {"properties": {"parameters": {"VTEC": [vtec]}, "affectedZones": zones}}
+
+    feed = json.dumps(
+        {
+            "features": [
+                alert("CON", "KOUN", ["OKC005", "OKC006"]),
+                alert("NEW", "KFWD", ["TXC001", "OKC006"]),
+                alert("CAN", "KTSA", ["OKC100"]),
+            ]
+        }
+    ).encode()
+    with patch(
+        "cogs.watch_fetch.http_get_bytes_conditional", AsyncMock(return_value=(feed, 200, {}))
+    ), patch("cogs.watch_fetch.http_get_text", AsyncMock(return_value=SPC_INDEX_HTML)):
+        result = await watch_fetch.fetch_active_watches_nws()
+
+    assert result["1234"]["affected_zones"] == ["OKC005", "OKC006", "TXC001"]

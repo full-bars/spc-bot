@@ -21,6 +21,7 @@ def cog(bot):
     c = SoundingCog.__new__(SoundingCog)
     c.bot = bot
     c._watch_centroids = {}
+    c._centroid_zone_counts = {}
     c._posted_watch_soundings = set()
     c._handled_watches = set()
     c._restore_attempted = True
@@ -107,3 +108,42 @@ async def test_handles_non_dict_info(cog):
 
     assert result is None
     nws_get.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_recomputed_when_more_offices_join(cog):
+    one, two = ["z1"], ["z1", "z2"]
+    lookup = AsyncMock(side_effect=[(35.0, -97.0), (33.0, -95.0)])
+    with patch("cogs.sounding.get_watch_centroid_cache", AsyncMock(return_value=None)), patch(
+        "cogs.sounding.get_watch_area_centroid", lookup
+    ), patch("cogs.sounding.set_watch_centroid_cache", AsyncMock()):
+        assert await cog._resolve_watch_centroid("0042", {"affected_zones": one}) == (35.0, -97.0)
+        assert await cog._resolve_watch_centroid("0042", {"affected_zones": two}) == (33.0, -95.0)
+        assert await cog._resolve_watch_centroid("0042", {"affected_zones": one}) == (33.0, -95.0)
+    assert lookup.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_centre_samples_the_whole_watch():
+    """The far end of a long zone list counts, and a detailed border has no extra weight."""
+    from cogs import sounding_utils
+
+    def square(lon, points):
+        edge = [[lon + i / points, 30.0] for i in range(points)]
+        return {
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [
+                    [*edge, [lon + 1, 30.0], [lon + 1, 31.0], [lon, 31.0], [lon, 30.0]]
+                ],
+            }
+        }
+
+    async def fetch(url, **_kwargs):
+        i = int(url)
+        return square(-100.0, 200) if i < 50 else square(-90.0, 1)
+
+    with patch.object(sounding_utils, "http_get_json", side_effect=fetch) as get:
+        lat, lon = await sounding_utils.get_watch_area_centroid([str(i) for i in range(100)])
+    assert (lat, lon) == (pytest.approx(30.5), pytest.approx(-94.5))
+    assert get.call_count == sounding_utils.MAX_CENTROID_ZONES

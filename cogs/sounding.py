@@ -73,6 +73,9 @@ class SoundingCog(commands.Cog):
         # fetch over NWS zone geometry; caching avoids N re-fetches when
         # building captions that consider every active watch.
         self._watch_centroids: dict = {}
+        # How many zones each centroid was based on. Offices join a watch one
+        # by one, so a centroid is worked out again when the list grows.
+        self._centroid_zone_counts: dict = {}
         # Guard against cog_load not running (observed in v5.2.0 prod:
         # SQLite had today's persisted dedup state but posts were still
         # being replayed on restart, strongly suggesting cog_load's
@@ -139,22 +142,23 @@ class SoundingCog(commands.Cog):
 
         Check order: in-memory dict → DB cache (12h TTL) → NWS zone HTTP calls.
         """
-        if watch_num in self._watch_centroids:
-            return self._watch_centroids[watch_num]
-
-        cached = await get_watch_centroid_cache(watch_num)
-        if cached:
-            self._watch_centroids[watch_num] = cached
-            return cached
-
         zones = info.get("affected_zones", []) if isinstance(info, dict) else []
+        known = self._watch_centroids.get(watch_num)
+        if known is None:
+            known = await get_watch_centroid_cache(watch_num)
+        if known:
+            self._watch_centroids[watch_num] = known
+            if len(zones) <= self._centroid_zone_counts.setdefault(watch_num, len(zones)):
+                return known
+
         if not zones:
             return None
         centroid = await get_watch_area_centroid(zones)
         if centroid:
             self._watch_centroids[watch_num] = centroid
+            self._centroid_zone_counts[watch_num] = len(zones)
             await set_watch_centroid_cache(watch_num, centroid)
-        return centroid
+        return centroid or known
 
     async def _watches_near(
         self,

@@ -403,6 +403,7 @@ class TestWatchesNearAndCaption:
         cog = SoundingCog.__new__(SoundingCog)
         cog.bot = bot
         cog._watch_centroids = {}
+        cog._centroid_zone_counts = {}
         return cog
 
     @pytest.mark.asyncio
