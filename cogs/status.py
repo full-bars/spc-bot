@@ -352,24 +352,32 @@ class StatusView(discord.ui.View):
         nwws_status = "🔴 DISCONNECTED"
         nwws_cog = self.bot.get_cog("NWWSCog")
         nwws_queue_depth: int | None = None
+        python_client = getattr(nwws_cog, "xmpp_client", None)
+        python_up = bool(python_client and python_client.is_connected)
         if nwws_cog and getattr(nwws_cog, "_use_rust", False):
+            rust_up = False
             try:
                 import spc_rust_core
 
                 rust_stats = spc_rust_core.nwws_stats()
-                if rust_stats.get("is_connected"):
-                    nwws_status = "🟢 CONNECTED (Rust)"
-                else:
-                    nwws_status = "🟡 CONNECTING... (Rust)"
+                rust_up = bool(rust_stats.get("is_connected"))
                 q = rust_stats.get("queue_depth", 0)
                 if q > 0:
                     nwws_queue_depth = q
             except Exception:
+                logger.debug("NWWS stats unavailable", exc_info=True)
+            if getattr(nwws_cog, "fallback_active", False) is True:
+                nwws_status = (
+                    "🟠 CONNECTED (Python fallback, Rust is quiet)"
+                    if python_up
+                    else "🔴 Rust is quiet, Python fallback connecting..."
+                )
+            elif rust_up:
+                nwws_status = "🟢 CONNECTED (Rust)"
+            else:
                 nwws_status = "🟡 CONNECTING... (Rust)"
-        elif nwws_cog and nwws_cog.xmpp_client:
-            nwws_status = (
-                "🟢 CONNECTED" if nwws_cog.xmpp_client.is_connected else "🟡 CONNECTING..."
-            )
+        elif python_client:
+            nwws_status = "🟢 CONNECTED (Python)" if python_up else "🟡 CONNECTING..."
         elif nwws_cog:
             nwws_status = "🟡 CONNECTING..." if self.bot.state.is_primary else "⚪ STANDBY"
 

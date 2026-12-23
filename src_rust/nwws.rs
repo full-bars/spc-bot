@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use xmpp_parsers::message::Message as XmppMessage;
+use xmpp_parsers::muc::Muc;
 use xmpp_parsers::presence::{Presence, Type as PresenceType};
 
 // ── NwwsMessage+State+NWWS_STATE ──
@@ -106,6 +107,33 @@ pub(crate) fn parse_xmpp_message(msg: &XmppMessage) -> Option<NwwsMessage> {
 
 type XmppClient = tokio_xmpp::Client;
 
+// ── join_room ──
+
+/// Announces availability and joins the NWWS room as a multi-user chat client.
+async fn join_room(client: &mut XmppClient, room: &str, nick: &str) -> Result<(), String> {
+    use std::str::FromStr;
+    use xmpp_parsers::jid::FullJid;
+
+    client
+        .send_stanza(Presence::new(PresenceType::None).into())
+        .await
+        .map_err(|e| format!("Failed to send presence stanza: {}", e))?;
+
+    let room_jid_str = format!("{}/{}", room, nick);
+    let room_jid = FullJid::from_str(&room_jid_str)
+        .map_err(|e| format!("Invalid room JID '{}': {}", room_jid_str, e))?;
+
+    let mut presence = Presence::new(PresenceType::None).with_payloads(vec![Muc::new().into()]);
+    presence.to = Some(room_jid.into());
+    client
+        .send_stanza(presence.into())
+        .await
+        .map_err(|e| format!("Failed to send presence stanza: {}", e))?;
+
+    eprintln!("[XMPP] Presence stanza sent to {}/{}", room, nick);
+    Ok(())
+}
+
 // ── join_muc ──
 
 /// Async function: connects to NWWS XMPP server and joins the MUC room.
@@ -157,24 +185,7 @@ pub(crate) async fn join_muc(
         return Err("Timeout waiting for XMPP online event".to_string());
     }
 
-    // Send presence stanza to join the MUC room
-    // Must address presence to room@conference.server/nick to properly join MUC
-    use xmpp_parsers::jid::FullJid;
-
-    let room_jid_str = format!("{}/{}", room_str, nick);
-    let room_jid = FullJid::from_str(&room_jid_str)
-        .map_err(|e| format!("Invalid room JID '{}': {}", room_jid_str, e))?;
-
-    let mut presence = Presence::new(PresenceType::None);
-    presence.to = Some(room_jid.into());
-
-    // Send the presence stanza (convert via Into trait)
-    client
-        .send_stanza(presence.into())
-        .await
-        .map_err(|e| format!("Failed to send presence stanza: {}", e))?;
-
-    eprintln!("[XMPP] Presence stanza sent to {}/{}", room_str, nick);
+    join_room(&mut client, &room_str, &nick).await?;
 
     // Wait briefly for room join confirmation
     tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
@@ -227,6 +238,21 @@ pub(crate) async fn nwws_connection_loop(
                             }
                             consecutive_timeouts = 0;
                             quiet_warned = false;
+                            match &event {
+                                tokio_xmpp::Event::Disconnected(e) => {
+                                    is_connected.store(false, Ordering::Relaxed);
+                                    eprintln!("[XMPP] Disconnected: {}", e);
+                                }
+                                // A new session is not in the room; a resumed one is.
+                                tokio_xmpp::Event::Online { resumed: false, .. } => {
+                                    let room = format!("nwws@conference.{}", server);
+                                    if let Err(e) = join_room(&mut client, &room, &user).await {
+                                        eprintln!("[XMPP] Rejoin failed: {}", e);
+                                        connection_error = true;
+                                    }
+                                }
+                                _ => {}
+                            }
                             // Process event - check if it's a stanza
                             if let Some(stanza) = event.into_stanza() {
                                 // Try to parse as message

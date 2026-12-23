@@ -3523,7 +3523,6 @@ dependencies = [
 [[package]]
 name = "tokio-xmpp"
 version = "5.0.0"
-source = "git+https://gitlab.com/xmpp-rs/xmpp-rs?rev=09640de5#09640de5f2b77a96f36efdabdbe8ce0825bfe8d0"
 dependencies = [
  "bytes",
  "futures",

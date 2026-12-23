@@ -9,6 +9,8 @@ All notable changes to this project will be documented in this file.
 - **`/displaysetup` and `/status` show whether the bot can post.** `/displaysetup` lists every destination with its channel and any missing permission. `/status` has a Posting Channels field. A 5-minute check alerts once when a channel stops working, before a warning needs it, and again when access returns.
 
 ### Fixed
+- **The Rust NWWS feed receives products.** A malformed element from one room member ended the connection on every join. It is now skipped, and the room is joined as a chat client and rejoined after a new session.
+- **Only one NWWS client runs.** Rust is the default. The Python client starts when Rust is quiet for 3 minutes and stops when it recovers, and `/status` shows which one is delivering.
 - **Warning follow-ups are delivered.** A follow-up seen first is posted, one that arrives during a send waits for it, escalations and extensions post as updates, a failed update is retried, and a partly cancelled warning is no longer announced as cancelled. Upgrades say "upgrades", and ended warnings are not replayed.
 - **One malformed NWS alert no longer hides the rest.**
 - **Subscribers are matched by county code and alert geometry, and are told even when the channel cannot be posted to.**

@@ -59,6 +59,11 @@ except (ImportError, AttributeError):
     _parse_md_number_rust = None
     _parse_watch_number_rust = None
 
+# The Python client takes over when Rust has delivered nothing for this long,
+# and stands down again once Rust products are this recent.
+_RUST_QUIET_SECONDS = 180
+_RUST_BACK_SECONDS = 60
+
 # Feature flag: use Rust NWWS backend if available
 _USE_RUST_NWWS = False
 try:
@@ -320,13 +325,23 @@ class NWWSClient(ClientXMPP):
         # Route to processing
         nwws_cog = self.bot.get_cog("NWWSCog")
         if nwws_cog:
+            nwws_cog.last_product_at = time.time()
             self.bot.loop.create_task(
                 nwws_cog._process_nwws_message(payload, raw_text, received_at, is_archived)
             )
 
 
 class NWWSCog(commands.Cog):
-    MANAGED_TASK_NAMES = [("monitor_connection", "nwws_connection")]
+    @property
+    def MANAGED_TASK_NAMES(self) -> list[tuple[str, str]]:
+        """Tasks the watchdog restarts. With Rust, Python is not one of them
+        unless it is standing in."""
+        if not self._use_rust:
+            return [("monitor_connection", "nwws_connection")]
+        names = [("_drain_rust_nwws", "nwws_rust"), ("_supervise_rust", "nwws_supervisor")]
+        if self.fallback_active:
+            names.append(("monitor_connection", "nwws_connection"))
+        return names
 
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -338,6 +353,9 @@ class NWWSCog(commands.Cog):
         self._reconnect_check_ts: float = 0.0
         self._transport_stuck_since: Optional[float] = None
         self.last_product_at: Optional[float] = None
+        self.rust_product_at: Optional[float] = None
+        self.fallback_active = False
+        self._rust_started_at = time.time()
 
     async def cog_load(self):
         if not all([NWWS_USER, NWWS_PASSWORD]):
@@ -353,7 +371,9 @@ class NWWSCog(commands.Cog):
 
                 spc_rust_core.nwws_start(NWWS_USER, NWWS_PASSWORD, NWWS_SERVER)
                 logger.info("Rust NWWS backend started successfully")
+                self._rust_started_at = time.time()
                 self._drain_rust_nwws.start()
+                self._supervise_rust.start()
                 return
             except Exception as e:
                 logger.warning(f"Rust NWWS startup failed, falling back to slixmpp: {e}")
@@ -377,6 +397,9 @@ class NWWSCog(commands.Cog):
 
             if self._drain_rust_nwws.is_running():
                 self._drain_rust_nwws.cancel()
+            if self._supervise_rust.is_running():
+                self._supervise_rust.cancel()
+            self._stop_fallback()
         else:
             self.monitor_connection.cancel()
             if self.xmpp_client:
@@ -390,8 +413,9 @@ class NWWSCog(commands.Cog):
         if self._use_rust:
             if not self._drain_rust_nwws.is_running():
                 self._drain_rust_nwws.start()
-            # If Rust is enabled, monitor_connection (legacy) should NOT run.
-            if self.monitor_connection.is_running():
+            if not self._supervise_rust.is_running():
+                self._supervise_rust.start()
+            if not self.fallback_active and self.monitor_connection.is_running():
                 self.monitor_connection.cancel()
             return
 
@@ -421,7 +445,7 @@ class NWWSCog(commands.Cog):
                     break
 
                 messages_drained += 1
-                self.last_product_at = time.time()
+                self.last_product_at = self.rust_product_at = time.time()
 
                 # Reconstruct payload object (adapts Rust dict to existing _process_nwws_message)
                 class RustPayload:
@@ -501,6 +525,38 @@ class NWWSCog(commands.Cog):
             self._use_rust = False  # Fall back to slixmpp
             if not self.monitor_connection.is_running():
                 self.monitor_connection.start()
+
+    def _stop_fallback(self):
+        self.fallback_active = False
+        if self.monitor_connection.is_running():
+            self.monitor_connection.cancel()
+        if self.xmpp_client:
+            self.xmpp_client.disconnect()
+            self.xmpp_client = None
+
+    @tasks.loop(seconds=30)
+    async def _supervise_rust(self):
+        """Run the Python client only while the Rust feed is not delivering."""
+        if not self._use_rust:
+            return
+        if not self.bot.state.is_primary:
+            if self.fallback_active:
+                self._stop_fallback()
+            return
+        now = time.time()
+        quiet = now - (self.rust_product_at or self._rust_started_at)
+        if not self.fallback_active and quiet > _RUST_QUIET_SECONDS:
+            logger.warning(f"[NWWS] No Rust product for {quiet:.0f}s, starting the Python client")
+            self.fallback_active = True
+            if not self.monitor_connection.is_running():
+                self.monitor_connection.start()
+        elif self.fallback_active and self.rust_product_at and quiet < _RUST_BACK_SECONDS:
+            logger.info("[NWWS] Rust feed is delivering again, stopping the Python client")
+            self._stop_fallback()
+
+    @_supervise_rust.before_loop
+    async def before_supervise(self):
+        await self.bot.wait_until_ready()
 
     async def _process_nwws_message(
         self, payload, raw_text: str, received_at, is_archived: bool = False
@@ -671,6 +727,9 @@ class NWWSCog(commands.Cog):
         logger.info(f"Connecting to {NWWS_SERVER}...")
         jid = f"{NWWS_USER}@{NWWS_SERVER}"
         self.xmpp_client = NWWSClient(jid, NWWS_PASSWORD, self.bot)
+        if self._use_rust:
+            # The Rust client holds the account's own nickname.
+            self.xmpp_client.nick += "-py"
 
         try:
             self.xmpp_client.connect((NWWS_SERVER, 5222))

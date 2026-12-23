@@ -32,4 +32,10 @@ default = ["extension-module"]
 
 [workspace]
 members = ["crates/radar_gif"]
+exclude = ["vendor"]
 resolver = "3"
+
+# Skips stream elements it does not know instead of dropping the connection.
+# One NWWS room member sends such an element on every join.
+[patch."https://gitlab.com/xmpp-rs/xmpp-rs"]
+tokio-xmpp = { path = "vendor/tokio-xmpp" }
