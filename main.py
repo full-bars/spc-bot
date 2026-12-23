@@ -24,6 +24,7 @@ from config import (
     __version__,
 )
 import utils.http
+from utils.dependency_check import outdated_requirements
 from utils.log_redact import RedactingFormatter
 from utils.http import CircuitOpenError
 from utils.state_store import (
@@ -440,6 +441,14 @@ async def send_bot_alert(title: str, description: str, critical: bool = False):
 async def on_ready():
     if bot.state.bot_start_time is None:
         bot.state.bot_start_time = datetime.now(timezone.utc)
+        outdated = outdated_requirements()
+        if outdated:
+            logger.warning(f"Installed packages are behind requirements.txt: {outdated}")
+            await send_bot_alert(
+                "Python packages out of date",
+                "Run `pip install -r requirements.txt` on this host:\n" + "\n".join(outdated),
+                critical=False,
+            )
 
     logger.info(f"Logged in as {bot.user} (id={bot.user.id})")
 

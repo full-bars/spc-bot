@@ -1541,7 +1541,6 @@ def _plot_sync(clean_data: dict, output_path: str, dark_mode: bool):
     """Synchronous plot generation — runs in executor."""
     spy.build_sounding(
         clean_data,
-        style="full",
         dark_mode=dark_mode,
         radar=None,
         map_zoom=0,
