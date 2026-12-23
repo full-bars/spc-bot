@@ -12,6 +12,7 @@ All notable changes to this project will be documented in this file.
 - **PTDS on `/radar` was rebuilt and reads as an index, not a percentage.** It now looks for debris first (a patch of high reflectivity and low CC) and then requires a velocity couplet at the same place, in every repeat of the lowest sweep. Before, it scored only the strongest mesocyclone in view, on whichever repeat of that sweep had the lowest recorded angle, up to five minutes off, so the score jumped between storms and missed close-range tornadoes. The embed has its own field with the location, the measured values and how many sweeps agree, and it says when nothing was found or nothing could be checked. The PTDS image shows the debris over dimmed reflectivity. A separate note marks possible debris fallout away from the tornado. It is still experimental: giant hail in a rotating storm can score as a possible match, and most tornadoes never show debris.
 
 ### Fixed
+- **A short IEM outage no longer hides soundings for hours.** Only real answers are remembered, "no sounding" is checked again for 12 hours, and sounding requests use the IEM proxy fallback.
 - **Soundings from IEM keep all their temperature levels.** Levels without a wind were dropped, often half the profile, which could change CAPE a lot. Their wind is now filled in from the levels around them.
 - **The AI sounding analysis gets STP, SCP, DCAPE, ECAPE, the LFC and the effective inflow layer.** They were always missing.
 - **The GSL fallback starts at the surface and is not used when it answers with a different time.**

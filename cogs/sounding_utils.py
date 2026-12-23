@@ -508,11 +508,20 @@ async def get_md_area_centroid(raw_text: str) -> tuple[float, float] | None:
 IEM_RAOB_URL = "https://mesonet.agron.iastate.edu/json/raob.py"
 
 # Per-hour cache: "{station}:{YYYYMMDDHH}" -> (probed_at, result_tuple_or_None)
-# Past soundings are immutable — hours > 2 hours old are cached permanently.
-# Recent hours (<= 2h) expire after RECENT_HOUR_TTL so a newly-indexed sounding
-# is picked up on the next probe.
+# A sounding that exists stays there, so a hit is kept. "No sounding" is only
+# trusted for a while, because IEM can index one hours late. Failed requests
+# are never cached.
 _HOUR_CACHE: dict = {}
-RECENT_HOUR_TTL = 1800  # 30 minutes for recent (<=2h) hours
+RECENT_HOUR_TTL = 1800  # "no sounding" for an hour up to 3 h old
+LATE_HOUR_TTL = 7200  # "no sounding" for an hour up to 12 h old
+
+
+def _hour_cache_is_fresh(entry: tuple, age_hours: float, now: datetime) -> bool:
+    probed_at, result = entry
+    if result is not None or age_hours > 12:
+        return True
+    ttl = RECENT_HOUR_TTL if age_hours <= 3 else LATE_HOUR_TTL
+    return (now - probed_at).total_seconds() < ttl
 
 
 def _iem_level_is_valid(lv: dict) -> bool:
@@ -730,9 +739,8 @@ async def get_available_sounding_times_iem(
     Check IEM for all available sounding times for a station in the last
     N hours.  Returns list of (year, month, day, hour) tuples.
 
-    Uses a per-hour cache: past hours (>2 h old) are cached permanently
-    (soundings are immutable once indexed); only the most recent 1-2 hours
-    are ever re-probed.  Limits concurrency to 5 simultaneous requests.
+    Uses a per-hour cache, see ``_HOUR_CACHE``.  Limits concurrency to 5
+    simultaneous requests.
 
     When ``any_only`` is True, stop as soon as one available time is found.
     The nearest-station expansion only needs to know whether a station has
@@ -754,17 +762,10 @@ async def get_available_sounding_times_iem(
     for dt in times_to_check:
         hour_key = f"{station_id}:{dt.strftime('%Y%m%d%H')}"
         if hour_key in _HOUR_CACHE:
-            cached_time, cached_tuple = _HOUR_CACHE[hour_key]
-            age_hours = (now - dt).total_seconds() / 3600
-            if age_hours > 2:
-                # Past hour — data is permanent.
-                if cached_tuple is not None:
-                    results.append(cached_tuple)
-                continue
-            if (now - cached_time).total_seconds() < RECENT_HOUR_TTL:
-                # Recent hour, cache still fresh.
-                if cached_tuple is not None:
-                    results.append(cached_tuple)
+            entry = _HOUR_CACHE[hour_key]
+            if _hour_cache_is_fresh(entry, (now - dt).total_seconds() / 3600, now):
+                if entry[1] is not None:
+                    results.append(entry[1])
                 continue
         uncached.append(dt)
 
@@ -795,7 +796,7 @@ async def get_available_sounding_times_iem(
             try:
                 data = await http_get_json(url, retries=1, timeout=8)
                 if not data:
-                    _HOUR_CACHE[hour_key] = (now, None)
+                    # The request failed, which says nothing about the sounding.
                     return None
                 profiles = data.get("profiles", [])
                 if profiles and profiles[0].get("profile"):

@@ -1,5 +1,6 @@
 # utils/http.py
 import asyncio
+import json
 import logging
 import re
 import time
@@ -718,6 +719,15 @@ async def http_get_json(
     url: str, retries: int = 1, timeout: int = TIMEOUT_STANDARD
 ) -> Optional[dict]:
     """Fetch JSON from a URL with retries and circuit breaker."""
+    if _eligible_for_proxy(url):
+        # Hosts that may refuse our own IP share the proxy fallback.
+        try:
+            content, _status = await http_get_bytes(url, retries=retries + 1, timeout=timeout)
+            return json.loads(content) if content else None
+        except (CircuitOpenError, ValueError) as e:
+            logger.warning(f"JSON fetch failed for {url.split('?')[0]}: {type(e).__name__}")
+            return None
+
     parsed = urlparse(url)
     host = parsed.netloc
     if circuit_breaker.is_open(host):
