@@ -75,7 +75,7 @@ FSL = """    254     12     20    DEC    2026
 
 
 async def _gsl(day):
-    with patch("utils.http.http_get_text", AsyncMock(return_value=FSL)):
+    with patch.object(su, "http_get_text", AsyncMock(return_value=FSL)):
         return await su.fetch_gsl_sounding("KOUN", "2026", "12", day, "12")
 
 

@@ -16,8 +16,7 @@ import re
 import sys
 import uuid
 from datetime import datetime, timedelta, timezone
-from functools import partial
-from typing import Awaitable, Callable, Optional
+from typing import Awaitable, Callable, Collection, Optional
 
 import aiohttp
 import matplotlib
@@ -43,6 +42,7 @@ from utils.http import (  # noqa: E402
     circuit_breaker,
     ensure_session,
     http_get_json,
+    http_get_text,
 )
 from utils.state_store import get_state, set_state  # noqa: E402  # follows sounderpy import
 
@@ -92,9 +92,10 @@ async def get_raob_stations() -> pd.DataFrame:
     async with _station_cache_lock:
         if _station_cache is not None:
             return _station_cache
-        loop = asyncio.get_running_loop()
-        df = await loop.run_in_executor(None, _fetch_stations)
-        _station_cache = df
+        text = await http_get_text(RAOB_STATIONS_URL, retries=2, timeout=15)
+        if not text:
+            raise RuntimeError("RAOB station list is unavailable")
+        _station_cache = _parse_stations(text)
     return _station_cache
 
 
@@ -247,9 +248,9 @@ async def get_sounding_params_text(
     return result
 
 
-def _fetch_stations() -> pd.DataFrame:
+def _parse_stations(text: str) -> pd.DataFrame:
     df = pd.read_csv(
-        RAOB_STATIONS_URL,
+        io.StringIO(text),
         skiprows=8,
         sep=",",
         names=["WMO", "ICAO", "NAME", "LOC", "EL", "LAT", "A", "LON", "B", "X"],
@@ -327,10 +328,8 @@ async def resolve_location(location: str) -> tuple[float, float, str]:
         # Try as METAR/radar site (K-prefix 4-letter)
         if len(loc) == 4 and loc.startswith("K"):
             try:
-                latlon = await asyncio.get_running_loop().run_in_executor(
-                    None, spy.get_latlon, "metar", loc
-                )
-                return float(latlon[0]), float(latlon[1]), f"radar site {loc}"
+                lat, lon = (await get_metar_coords())[loc]
+                return lat, lon, f"radar site {loc}"
             except Exception as e:
                 logger.debug(f"[SOUNDING] METAR lookup for {loc!r} failed: {e}")
 
@@ -841,7 +840,94 @@ async def get_available_sounding_times_iem(
 
 # ── ACARS functions ───────────────────────────────────────────────────────────
 
-_ACARS_STATION_COORDS: dict = {}
+ACARS_ARCHIVE_URL = "https://sharp.weather.ou.edu/soundings/acars"
+METAR_STATIONS_URL = (
+    "https://raw.githubusercontent.com/kylejgillett/sounderpy/main/src/METAR-STATIONS.txt"
+)
+_ACARS_FILE_RE = re.compile(r'href="(?:[^"]*/)?([A-Z0-9]{3,4})_(\d{4})\.txt"')
+_metar_coords: Optional[dict[str, tuple[float, float]]] = None
+_metar_coords_lock: asyncio.Lock = asyncio.Lock()
+
+
+def _parse_metar_stations(text: str) -> dict[str, tuple[float, float]]:
+    """ICAO -> (lat, lon) from the fixed-width METAR station list."""
+    coords = {}
+    for line in text.splitlines():
+        if line.startswith("!") or len(line) != 83:
+            continue
+        icao = line[20:24].strip()
+        try:
+            lat = int(line[39:41]) + int(line[42:44]) / 60
+            lon = int(line[47:50]) + int(line[51:53]) / 60
+        except ValueError:
+            continue
+        if icao:
+            coords[icao] = (
+                -lat if line[44] == "S" else lat,
+                -lon if line[53] == "W" else lon,
+            )
+    return coords
+
+
+async def get_metar_coords() -> dict[str, tuple[float, float]]:
+    """Airport positions, downloaded once. Empty when the list is unavailable."""
+    global _metar_coords
+    async with _metar_coords_lock:
+        if _metar_coords is None:
+            try:
+                text = await http_get_text(METAR_STATIONS_URL, retries=2, timeout=10)
+            except CircuitOpenError:
+                text = None
+            _metar_coords = _parse_metar_stations(text or "") or None
+        return _metar_coords or {}
+
+
+async def _latest_acars_profiles(
+    hours_back: int, wanted: Callable[[float, float], bool]
+) -> list[dict]:
+    """Newest profile per airport over the last hours, newest hour first, for
+    airports whose position passes ``wanted``."""
+    now = datetime.now(timezone.utc)
+    hours = [now - timedelta(hours=h) for h in range(hours_back + 1)]
+
+    async def listing(dt: datetime) -> str:
+        try:
+            url = f"{ACARS_ARCHIVE_URL}/{dt:%Y/%m/%d/%H}/"
+            return await http_get_text(url, retries=1, timeout=8) or ""
+        except Exception as e:
+            logger.debug(f"[ACARS] No profiles for {dt:%Y-%m-%d %H}z: {e}")
+            return ""
+
+    coords, *pages = await asyncio.gather(get_metar_coords(), *[listing(dt) for dt in hours])
+    results = []
+    seen_airports: set[str] = set()
+    for dt, page in zip(hours, pages):
+        # Newest first, so the first profile seen for an airport is its latest.
+        files = sorted(set(_ACARS_FILE_RE.findall(page)), key=lambda f: (f[1], f[0]), reverse=True)
+        for airport, time_part in files:
+            # ACARS uses 3-letter codes; the station list needs the K prefix
+            position = coords.get(airport if len(airport) == 4 else "K" + airport)
+            if airport in seen_airports or position is None or not wanted(*position):
+                continue
+            seen_airports.add(airport)
+            results.append(
+                {
+                    "profile_id": f"{airport}_{time_part}",
+                    "airport": airport,
+                    "name": airport,
+                    "lat": position[0],
+                    "lon": position[1],
+                    "year": f"{dt:%Y}",
+                    "month": f"{dt:%m}",
+                    "day": f"{dt:%d}",
+                    "acars_hour": f"{dt:%H}",
+                    # One post per airport and hour: a hub has a new profile
+                    # every few minutes. Images and AI text are kept per hour too.
+                    "pkey": f"acars:{airport}:{dt:%Y%m%d_%H}z",
+                    "time_label": f"{time_part[:2]}:{time_part[2:]}z",
+                }
+            )
+    return results
 
 
 async def get_acars_profiles_near(
@@ -854,83 +940,20 @@ async def get_acars_profiles_near(
     Find available ACARS profiles near a location.
     Returns list of dicts sorted by distance.
     """
-    # sounderpy import is deferred: importing it eagerly triggers
-    # network I/O (station list fetch) that we want to avoid at startup.
-    import sounderpy as spy  # noqa: PLC0415
-
-    now = datetime.now(timezone.utc)
-    results = []
-    seen_airports = set()
-
-    for h_back in range(hours_back + 1):
-        check_time = now - timedelta(hours=h_back)
-        year = check_time.strftime("%Y")
-        month = check_time.strftime("%m")
-        day = check_time.strftime("%d")
-        hour = check_time.strftime("%H")
-
-        try:
-            loop = asyncio.get_running_loop()
-            acars = await loop.run_in_executor(
-                None, partial(spy.acars_data, year, month, day, hour)
-            )
-            profiles = await loop.run_in_executor(None, acars.list_profiles)
-        except Exception as e:
-            logger.debug(f"[ACARS] No profiles for {year}/{month}/{day} {hour}z: {e}")
-            continue
-
-        for profile_id in profiles:
-            airport_code = profile_id.split("_")[0]
-            if airport_code in seen_airports:
-                continue
-
-            airport_latlon = _ACARS_STATION_COORDS.get(airport_code)
-            if airport_latlon is None:
-                try:
-                    # ACARS uses 3-letter codes; get_latlon needs K prefix for US airports
-                    metar_code = airport_code if len(airport_code) == 4 else "K" + airport_code
-                    latlon = await loop.run_in_executor(
-                        None, partial(spy.get_latlon, "metar", metar_code)
-                    )
-                    airport_latlon = (float(latlon[0]), float(latlon[1]))
-                    _ACARS_STATION_COORDS[airport_code] = airport_latlon
-                except Exception as e:
-                    logger.debug(f"[ACARS] Airport lookup failed for {airport_code!r}: {e}")
-                    continue
-
-            dist = haversine(lat, lon, airport_latlon[0], airport_latlon[1])
-            if dist <= max_dist_km:
-                seen_airports.add(airport_code)
-                time_part = profile_id.split("_")[1] if "_" in profile_id else hour + "00"
-                # High-precision deduplication key used by SoundingCog
-                pkey = f"acars:{airport_code}:{year}{month}{day}_{time_part}z"
-                results.append(
-                    {
-                        "profile_id": profile_id,
-                        "airport": airport_code,
-                        "name": airport_code,
-                        "lat": airport_latlon[0],
-                        "lon": airport_latlon[1],
-                        "dist_km": round(dist, 1),
-                        "year": year,
-                        "month": month,
-                        "day": day,
-                        "acars_hour": hour,
-                        "pkey": pkey,
-                        "time_label": f"{time_part[:2]}:{time_part[2:]}z"
-                        if len(time_part) >= 4
-                        else f"{time_part}z",
-                    }
-                )
-
-    results.sort(key=lambda x: x["dist_km"])
-    return results[:5]
+    profiles = await _latest_acars_profiles(
+        hours_back, lambda a_lat, a_lon: haversine(lat, lon, a_lat, a_lon) <= max_dist_km
+    )
+    for p in profiles:
+        p["dist_km"] = round(haversine(lat, lon, p["lat"], p["lon"]), 1)
+    profiles.sort(key=lambda p: p["dist_km"])
+    return profiles[:5]
 
 
 async def get_acars_profiles_in_polygon(
     polygon,
     hours_back: int = 3,
     max_results: int = 25,
+    exclude: Collection[str] = (),
 ) -> list[dict]:
     """Find ACARS profiles whose airport sits inside ``polygon`` (EPSG:4326).
 
@@ -940,80 +963,18 @@ async def get_acars_profiles_in_polygon(
     coverage alone misses the convective boundary layer detail that
     ACARS provides at hub airports.
 
-    ``polygon`` should already include any desired buffer.
+    ``polygon`` should already include any desired buffer. Profiles whose
+    ``pkey`` is in ``exclude`` do not count towards ``max_results``.
     """
     if polygon is None:
         return []
 
-    import sounderpy as spy  # noqa: PLC0415
-
     from utils.spc_outlook import is_inside_polygon
 
-    now = datetime.now(timezone.utc)
-    results: list[dict] = []
-    seen_airports: set[str] = set()
-
-    for h_back in range(hours_back + 1):
-        check_time = now - timedelta(hours=h_back)
-        year = check_time.strftime("%Y")
-        month = check_time.strftime("%m")
-        day = check_time.strftime("%d")
-        hour = check_time.strftime("%H")
-
-        try:
-            loop = asyncio.get_running_loop()
-            acars = await loop.run_in_executor(
-                None, partial(spy.acars_data, year, month, day, hour)
-            )
-            profiles = await loop.run_in_executor(None, acars.list_profiles)
-        except Exception as e:
-            logger.debug(f"[ACARS] No profiles for {year}/{month}/{day} {hour}z: {e}")
-            continue
-
-        for profile_id in profiles:
-            airport_code = profile_id.split("_")[0]
-            if airport_code in seen_airports:
-                continue
-
-            airport_latlon = _ACARS_STATION_COORDS.get(airport_code)
-            if airport_latlon is None:
-                try:
-                    metar_code = airport_code if len(airport_code) == 4 else "K" + airport_code
-                    latlon = await loop.run_in_executor(
-                        None, partial(spy.get_latlon, "metar", metar_code)
-                    )
-                    airport_latlon = (float(latlon[0]), float(latlon[1]))
-                    _ACARS_STATION_COORDS[airport_code] = airport_latlon
-                except Exception as e:
-                    logger.debug(f"[ACARS] Airport lookup failed for {airport_code!r}: {e}")
-                    continue
-
-            if is_inside_polygon(airport_latlon[0], airport_latlon[1], polygon):
-                seen_airports.add(airport_code)
-                time_part = profile_id.split("_")[1] if "_" in profile_id else hour + "00"
-                # High-precision deduplication key used by SoundingCog
-                pkey = f"acars:{airport_code}:{year}{month}{day}_{time_part}z"
-                results.append(
-                    {
-                        "profile_id": profile_id,
-                        "airport": airport_code,
-                        "name": airport_code,
-                        "lat": airport_latlon[0],
-                        "lon": airport_latlon[1],
-                        "year": year,
-                        "month": month,
-                        "day": day,
-                        "acars_hour": hour,
-                        "pkey": pkey,
-                        "time_label": f"{time_part[:2]}:{time_part[2:]}z"
-                        if len(time_part) >= 4
-                        else f"{time_part}z",
-                    }
-                )
-            if len(results) >= max_results:
-                return results
-
-    return results
+    profiles = await _latest_acars_profiles(
+        hours_back, lambda lat, lon: is_inside_polygon(lat, lon, polygon)
+    )
+    return [p for p in profiles if p["pkey"] not in exclude][:max_results]
 
 
 def _fsl_valid_time(text: str) -> Optional[datetime]:
@@ -1174,8 +1135,6 @@ async def fetch_gsl_sounding(
     )
 
     try:
-        from utils.http import http_get_text
-
         text = await http_get_text(url, retries=1, timeout=15)
         if not text or "No data available" in text:
             return None
@@ -1216,15 +1175,19 @@ async def fetch_acars_sounding(
 
     loop = asyncio.get_running_loop()
     try:
-        acars = await loop.run_in_executor(None, lambda: spy.acars_data(year, month, day, hour))
-        await loop.run_in_executor(None, acars.list_profiles)
-        clean_data = await loop.run_in_executor(None, lambda: acars.get_profile(profile_id))
+        acars = spy.acars_data(year, month, day, hour)
+        # hush: skip the parameter printout, which is slow and never seen.
+        # SounderPy sets no time limit on its downloads.
+        clean_data = await asyncio.wait_for(
+            loop.run_in_executor(None, lambda: acars.get_profile(profile_id, hush=True)),
+            timeout=30.0,
+        )
         if validate_sounding_data(clean_data, min_levels=8):  # ACARS needs a bit more depth
             return clean_data
         logger.warning(f"[ACARS] Profile {profile_id} failed validation (shallow or empty)")
         return None
     except Exception as e:
-        logger.warning(f"[ACARS] Fetch failed for {profile_id}: {e}")
+        logger.warning(f"[ACARS] Fetch failed for {profile_id}: {type(e).__name__}: {e}")
         return None
 
 
@@ -1500,7 +1463,7 @@ async def fetch_sounding(
             wyo_data = await asyncio.wait_for(
                 loop.run_in_executor(
                     concurrent.futures.ThreadPoolExecutor(max_workers=1),
-                    lambda: spy.get_obs_data(station_id, year, month, day, hour),
+                    lambda: spy.get_obs_data(station_id, year, month, day, hour, hush=True),
                 ),
                 timeout=20.0,
             )

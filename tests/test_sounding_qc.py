@@ -275,7 +275,7 @@ class TestMultiSourceSounding:
         async def mock_get(*args, **kwargs):
             return "No data available"
 
-        monkeypatch.setattr("utils.http.http_get_text", mock_get)
+        monkeypatch.setattr("cogs.sounding_utils.http_get_text", mock_get)
 
         out = await fetch_gsl_sounding("KILX", "2026", "05", "01", "12")
         assert out is None

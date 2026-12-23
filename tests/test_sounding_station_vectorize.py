@@ -1,5 +1,5 @@
 """
-Parity tests for _fetch_stations and find_nearest_stations.
+Parity tests for _parse_stations and find_nearest_stations.
 
 These pin the behaviour of the vectorized refactor against a known
 CSV fixture, ensuring the hemisphere-sign logic and stripped column
@@ -42,7 +42,7 @@ def _make_df() -> pd.DataFrame:
     )
 
 
-# ── _fetch_stations parity ────────────────────────────────────────────────────
+# ── _parse_stations parity ────────────────────────────────────────────────────
 
 
 class TestFetchStationsParity:
@@ -65,7 +65,7 @@ class TestFetchStationsParity:
         return df
 
     def _apply_new(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Vectorized implementation matching the refactored _fetch_stations."""
+        """Vectorized implementation matching the refactored _parse_stations."""
         df = df[pd.to_numeric(df["LAT"], errors="coerce").notna()].copy()
         df["ICAO"] = df["ICAO"].str.strip()
         df["NAME"] = df["NAME"].str.strip()

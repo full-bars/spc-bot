@@ -528,7 +528,10 @@ class SoundingCog(commands.Cog):
         # ── ACARS sweep ───────────────────────────────────────────────────
         try:
             acars_in_poly = await get_acars_profiles_in_polygon(
-                polygon, hours_back=2, max_results=15
+                polygon,
+                hours_back=2,
+                max_results=15,
+                exclude=self.bot.state.posted_soundings,
             )
         except Exception as e:
             logger.warning(f"ACARS poll failed: {e}")
@@ -1068,7 +1071,12 @@ class SoundingCog(commands.Cog):
         # leave the user with nothing to select.
         acars_task = asyncio.create_task(get_acars_profiles_near(lat, lon, max_dist_km=400))
         verified, candidates = await find_nearest_stations_with_data(lat, lon, stations_df)
-        acars_profiles = await acars_task
+        try:
+            acars_profiles = await asyncio.wait_for(acars_task, timeout=15.0)
+        except Exception as e:
+            # Aircraft profiles are an extra. Show the stations without them.
+            logger.warning(f"[SOUNDING] ACARS search failed: {type(e).__name__}: {e}")
+            acars_profiles = []
         # Fall back to unverified nearest stations if even a wide search found
         # nothing. Sources may be temporarily unavailable — still offer the
         # picker so the user can attempt a fetch (post_sounding handles the
