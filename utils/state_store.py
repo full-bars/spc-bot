@@ -78,7 +78,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import redis.asyncio as aioredis
@@ -876,6 +878,9 @@ async def forget_old_warnings() -> list[str]:
 # ── Soundings ─────────────────────────────────────────────────────────────────
 
 
+_SOUNDING_KEY_DATE_RE = re.compile(r":(\d{4})-?(\d{2})-?(\d{2})_\d+z$")
+
+
 async def get_posted_soundings() -> Set[str]:
     hit, val = _cache_get("posted_soundings")
     if hit:
@@ -902,6 +907,19 @@ async def add_posted_sounding(pkey: str) -> None:
 async def prune_posted_soundings(max_days: int = 2) -> None:
     await sqlite_backend.prune_posted_soundings(max_days)
     _cache_invalidate("posted_soundings")
+    # The Redis set holds no times, so go by the date in the key.
+    oldest = (datetime.now(timezone.utc) - timedelta(days=max_days)).strftime("%Y%m%d")
+    try:
+        keys = await _redis_cmd("SMEMBERS", "spcbot:posted_soundings") or []
+        old = []
+        for key in keys:
+            m = _SOUNDING_KEY_DATE_RE.search(key)
+            if m and "".join(m.groups()) < oldest:
+                old.append(key)
+        if old:
+            await _redis_cmd("SREM", "spcbot:posted_soundings", *old)
+    except _RedisUnavailable:
+        pass  # pruned at the next start
 
 
 async def get_sounding_handled_watches() -> Set[str]:

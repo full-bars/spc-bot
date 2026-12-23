@@ -144,8 +144,7 @@ class TestPostSoundingsForWatch:
         from cogs.sounding import SoundingCog
 
         bot = self._make_bot()
-        cog = SoundingCog.__new__(SoundingCog)
-        cog.bot = bot
+        cog = SoundingCog(bot)
         cog.bot.state.posted_soundings = set()
         cog.bot.state.sounding_handled_watches = set()
         cog._restore_attempted = True
@@ -162,8 +161,7 @@ class TestPostSoundingsForWatch:
         from cogs.sounding import SoundingCog
 
         bot = self._make_bot()
-        cog = SoundingCog.__new__(SoundingCog)
-        cog.bot = bot
+        cog = SoundingCog(bot)
         cog.bot.state.posted_soundings = set()
         cog.bot.state.sounding_handled_watches = set()
         cog._restore_attempted = True
@@ -175,7 +173,9 @@ class TestPostSoundingsForWatch:
             "affected_zones": ["https://api.weather.gov/zones/county/IAC001"],
         }
 
-        with patch("cogs.sounding.get_watch_area_centroid", new=AsyncMock(return_value=None)):
+        with patch(
+            "cogs.sounding.get_watch_area_centroid", new=AsyncMock(return_value=None)
+        ), patch("cogs.sounding.get_watch_centroid_cache", new=AsyncMock(return_value=None)):
             await cog.post_soundings_for_watch("0102", nws_info, channel)
 
         channel.send.assert_not_called()

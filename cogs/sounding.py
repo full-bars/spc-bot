@@ -7,8 +7,9 @@ Supports city names, radar site codes, and RAOB station IDs.
 import asyncio
 import logging
 import os
+from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Awaitable, Callable, Iterable, Optional
 
 import discord
 import pandas as pd
@@ -60,6 +61,26 @@ WATCH_APPLICABLE_RADIUS_KM = 500.0
 logger = logging.getLogger("spc_bot")
 
 
+# A profile that cannot be drawn is given up after this many tries.
+MAX_PLOT_FAILURES = 3
+
+
+@dataclass(frozen=True)
+class SoundingJob:
+    """One sounding to post automatically. ``pkey`` identifies it across all
+    the loops, so each sounding is posted once."""
+
+    pkey: str
+    station_id: str
+    label: str
+    time_label: str
+    type_label: str
+    image_name: str
+    fetch: Callable[[], Awaitable[Optional[dict]]]
+    caption: Callable[[], Awaitable[str]]
+    is_acars: bool = False
+
+
 class SoundingCog(commands.Cog):
     MANAGED_TASK_NAMES = [
         ("auto_sounding_watches", "auto_sounding_watches"),
@@ -76,6 +97,11 @@ class SoundingCog(commands.Cog):
         # How many zones each centroid was based on. Offices join a watch one
         # by one, so a centroid is worked out again when the list grows.
         self._centroid_zone_counts: dict = {}
+        # Soundings and watches being worked on right now. They are saved as
+        # posted only after Discord accepted them, so a failure is retried.
+        self._in_flight: set[str] = set()
+        self._watches_in_progress: set[str] = set()
+        self._plot_failures: dict[str, int] = {}
         # Guard against cog_load not running (observed in v5.2.0 prod:
         # SQLite had today's persisted dedup state but posts were still
         # being replayed on restart, strongly suggesting cog_load's
@@ -132,6 +158,119 @@ class SoundingCog(commands.Cog):
     async def _mark_sounding_posted(self, pkey: str):
         """Mark a sounding as posted in memory and persistent store."""
         await self.bot.state.add_posted_sounding(pkey)
+
+    def _claim(self, pkey: str) -> bool:
+        """Reserve a sounding for the caller. False when it is posted, being
+        posted by another loop, or cannot be drawn."""
+        if (
+            pkey in self.bot.state.posted_soundings
+            or pkey in self._in_flight
+            or self._plot_failures.get(pkey, 0) >= MAX_PLOT_FAILURES
+        ):
+            return False
+        self._in_flight.add(pkey)
+        return True
+
+    def _raob_job(self, station: dict, when: tuple, type_label: str, caption) -> SoundingJob:
+        sid = station.get("icao") or station.get("wmo") or ""
+        y, mo, d, h = when
+
+        async def fetch() -> Optional[dict]:
+            return await fetch_sounding(
+                sid,
+                y,
+                mo,
+                d,
+                h,
+                station_name=station["name"],
+                lat=station["lat"],
+                lon=station["lon"],
+            )
+
+        return SoundingJob(
+            pkey=f"raob:{sid}:{y}-{mo}-{d}_{h}z",
+            station_id=sid,
+            label=station["name"],
+            time_label=f"{mo}-{d}-{y} {h}z",
+            type_label=type_label,
+            image_name=f"sounding_{sid}_{y}{mo}{d}_{h}z",
+            fetch=fetch,
+            caption=caption,
+        )
+
+    def _acars_job(self, p: dict, type_label: str, caption) -> SoundingJob:
+        async def fetch() -> Optional[dict]:
+            return await fetch_acars_sounding(
+                p["profile_id"], p["year"], p["month"], p["day"], p["acars_hour"]
+            )
+
+        return SoundingJob(
+            pkey=p["pkey"],
+            station_id=p["airport"],
+            label=p["airport"],
+            time_label=p["time_label"],
+            type_label=type_label,
+            image_name=f"acars_{p['airport']}_{p['year']}{p['month']}{p['day']}_{p['acars_hour']}z",
+            fetch=fetch,
+            caption=caption,
+            is_acars=True,
+        )
+
+    def _watch_caption(self, lat: float, lon: float, fallback_num: str, fallback_label: str):
+        """Caption for a sounding near a watch, worked out when it is sent."""
+
+        async def caption() -> str:
+            applicable = await self._watches_near(lat, lon)
+            return self._format_watches_caption(applicable, fallback_num, fallback_label)
+
+        return caption
+
+    async def _post_jobs(self, jobs: Iterable[SoundingJob], channel) -> None:
+        """Fetch, plot and send every job that is not posted yet, a few at a time."""
+        claimed = [job for job in jobs if self._claim(job.pkey)]
+        try:
+            for i in range(0, len(claimed), 3):
+                await self._post_batch(claimed[i : i + 3], channel)
+        finally:
+            self._in_flight.difference_update(job.pkey for job in claimed)
+
+    async def _post_batch(self, jobs: list[SoundingJob], channel) -> None:
+        fetched = await asyncio.gather(*[job.fetch() for job in jobs])
+        ready = []
+        for job, data in zip(jobs, fetched):
+            if data:
+                ready.append((job, data, os.path.join(CACHE_DIR, job.image_name)))
+            else:
+                logger.info(f"No data yet for {job.pkey}")
+        plotted = await asyncio.gather(*[generate_plot(data, path) for _, data, path in ready])
+
+        for (job, data, path), success in zip(ready, plotted):
+            png_path = path + ".png"
+            if not success or not os.path.exists(png_path):
+                failures = self._plot_failures.get(job.pkey, 0) + 1
+                self._plot_failures[job.pkey] = failures
+                logger.warning(f"Plot failed for {job.pkey} ({failures}/{MAX_PLOT_FAILURES})")
+                continue
+
+            async def sent(pkey: str = job.pkey) -> None:
+                await self._mark_sounding_posted(pkey)
+                self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
+
+            await send_sounding_embed(
+                interaction=None,
+                station_id=job.station_id,
+                label=job.label,
+                time_label=job.time_label,
+                dark_mode=False,
+                png_path=png_path,
+                fallback_note=f" | {await job.caption()}",
+                clean_data=data,
+                channel=channel,
+                is_acars=job.is_acars,
+                type_label=job.type_label,
+                autopost_summary=True,
+                on_sent=sent,
+            )
 
     async def _mark_watch_handled(self, watch_num: str):
         """Mark a watch as having soundings handled in memory and persistent store."""
@@ -213,10 +352,15 @@ class SoundingCog(commands.Cog):
     @tasks.loop(minutes=15)
     async def monitor_special_soundings(self):
         """
-        Background task to monitor for 'special' (non-standard) sounding
-        releases near active watches. Standard 00z/12z releases are
-        handled by auto_sounding_watches.
+        Background task to post new soundings near active watches: special
+        releases, and 00z/12z ones that auto_sounding_watches did not get.
         """
+        try:
+            await self._tick_special_soundings()
+        except Exception as e:
+            logger.exception(f"Tick failed: {e}")
+
+    async def _tick_special_soundings(self):
         await self.bot.wait_until_ready()
         if not self.bot.state.is_primary:
             return
@@ -239,7 +383,7 @@ class SoundingCog(commands.Cog):
 
         # 1. Identify all unique stations near all active watches
         station_targets = {}  # sid -> station_info
-        for watch_num, info in active_watches.items():
+        for watch_num, info in list(active_watches.items()):
             centroid = await self._resolve_watch_centroid(watch_num, info)
             if not centroid:
                 continue
@@ -253,107 +397,25 @@ class SoundingCog(commands.Cog):
         if not station_targets:
             return
 
-        # 2. Check IEM availability for all targets concurrently
-        async def _check_target(sid, station_info):
-            # Check last 18 hours to catch special releases
-            avail = await get_available_sounding_times_iem(sid, hours_back=18)
-            if not avail:
-                return None
-
-            # We check ALL available soundings in the window, not just the newest,
-            # in case multiple special releases happened (e.g. 18z then 20z).
-            # Claim each key atomically (no await between check and add) so a
-            # concurrent monitor_high_risk_soundings tick can't race and double-post.
-            to_post = []
-            for y, mo, d, h in avail:
-                tkey = f"{y}-{mo}-{d}_{h}z"
-                pkey = f"raob:{sid}:{tkey}"
-                if pkey not in self.bot.state.posted_soundings:
-                    await self._mark_sounding_posted(pkey)
-                    to_post.append((station_info, sid, y, mo, d, h, tkey, pkey))
-            return to_post
-
-        check_results = await asyncio.gather(
-            *[_check_target(sid, info) for sid, info in station_targets.items()]
+        # 2. Check IEM availability for all targets concurrently. Only recent
+        # soundings: an old one says little about the storms in the watch.
+        stations = list(station_targets.items())
+        available = await asyncio.gather(
+            *[get_available_sounding_times_iem(sid, hours_back=6) for sid, _ in stations]
         )
-
-        # Flatten and filter
-        all_to_post = []
-        for res in check_results:
-            if res:
-                all_to_post.extend(res)
-
-        if not all_to_post:
-            return
-
-        logger.info(f"Found {len(all_to_post)} new sounding(s) near active watches")
-
-        # 3. Process new soundings (Fetch -> Plot -> Send)
-        # To avoid flooding, we process them in small batches if there are many
-        for i in range(0, len(all_to_post), 3):
-            batch = all_to_post[i : i + 3]
-
-            # Fetch
-            async def _fetch_mon(station, sid, y, mo, d, h, tkey, pkey):
-                data = await fetch_sounding(
-                    sid,
-                    y,
-                    mo,
-                    d,
-                    h,
-                    station_name=station["name"],
-                    lat=station["lat"],
-                    lon=station["lon"],
+        jobs = []
+        for (_, station), times in zip(stations, available):
+            caption = self._watch_caption(station["lat"], station["lon"], "0000", "Watch")
+            for when in times:
+                special = when[3] not in ("00", "12")
+                jobs.append(
+                    self._raob_job(
+                        station, when, "Special Sounding" if special else "Auto Sounding", caption
+                    )
                 )
-                if not data:
-                    self.bot.state.posted_soundings.discard(pkey)
-                return station, sid, y, mo, d, h, data, pkey
 
-            fetched = await asyncio.gather(*[_fetch_mon(*r) for r in batch])
-
-            # Plot
-            plot_jobs = []
-            for station, sid, y, mo, d, h, data, pkey in fetched:
-                if not data:
-                    continue
-                opath = os.path.join(CACHE_DIR, f"sounding_{sid}_{y}{mo}{d}_{h}z")
-                plot_jobs.append((station, sid, y, mo, d, h, data, opath, pkey))
-
-            if not plot_jobs:
-                continue
-
-            plot_results = await asyncio.gather(
-                *[generate_plot(data, opath) for *_, data, opath, _ in plot_jobs]
-            )
-
-            # Send — roll back dedup claim if plot failed
-            for (station, sid, y, mo, d, h, data, opath, pkey), success in zip(
-                plot_jobs, plot_results
-            ):
-                png_path = opath + ".png"
-                if not success or not os.path.exists(png_path):
-                    self.bot.state.posted_soundings.discard(pkey)
-                    continue
-
-                applicable = await self._watches_near(station["lat"], station["lon"])
-                # We know there's at least one applicable watch because that's how we found the station
-                watches_frag = self._format_watches_caption(applicable, "0000", "Watch")
-
-                time_label = f"{mo}-{d}-{y} {h}z"
-                await send_sounding_embed(
-                    interaction=None,
-                    station_id=sid,
-                    label=station["name"],
-                    time_label=time_label,
-                    dark_mode=False,
-                    png_path=png_path,
-                    fallback_note=f" | {watches_frag}",
-                    clean_data=data,
-                    channel=channel,
-                    type_label="Special Sounding",
-                    autopost_summary=True,
-                )
-                self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
+        # 3. Fetch, plot and send the new ones
+        await self._post_jobs(jobs, channel)
 
     @tasks.loop(minutes=15)
     async def monitor_high_risk_soundings(self):
@@ -444,158 +506,42 @@ class SoundingCog(commands.Cog):
         caption_prefix = "High-Risk" if "HIGH" in labels else "MDT-Risk"
         logger.info(f"{labels_str} active — {len(in_area)} RAOB stations inside polygon")
 
+        async def caption() -> str:
+            return f"Inside SPC Day 1 {labels_str} risk area"
+
         # ── RAOB sweep ────────────────────────────────────────────────────
-        async def _check_station(station):
-            sid = station.get("icao") or station.get("wmo")
-            avail = await get_available_sounding_times_iem(sid, hours_back=18)
-            if not avail:
-                return []
-            # Claim atomically (no await between check and add) to prevent a
-            # concurrent monitor_special_soundings tick from racing on the same key.
-            new_times = []
-            for y, mo, d, h in avail:
-                tkey = f"{y}-{mo}-{d}_{h}z"
-                pkey = f"raob:{sid}:{tkey}"
-                if pkey not in self.bot.state.posted_soundings:
-                    await self._mark_sounding_posted(pkey)
-                    new_times.append((station, sid, y, mo, d, h, tkey, pkey))
-            return new_times
-
-        per_station = await asyncio.gather(*[_check_station(s) for s in in_area])
-        to_post: list = []
-        for batch in per_station:
-            to_post.extend(batch)
-
-        if to_post:
-            logger.info(f"Found {len(to_post)} new RAOB sounding(s) inside {labels_str} polygon")
-
-            # Process in batches of 3 to keep memory and Discord rate-limit happy
-            for i in range(0, len(to_post), 3):
-                batch = to_post[i : i + 3]
-
-                async def _fetch(station, sid, y, mo, d, h, tkey, pkey):
-                    data = await fetch_sounding(
-                        sid,
-                        y,
-                        mo,
-                        d,
-                        h,
-                        station_name=station["name"],
-                        lat=station["lat"],
-                        lon=station["lon"],
-                    )
-                    return station, sid, y, mo, d, h, data
-
-                fetched = await asyncio.gather(*[_fetch(*r) for r in batch])
-
-                plot_jobs = []
-                for station, sid, y, mo, d, h, data in fetched:
-                    if not data:
-                        continue
-                    opath = os.path.join(CACHE_DIR, f"sounding_{sid}_{y}{mo}{d}_{h}z")
-                    plot_jobs.append((station, sid, y, mo, d, h, data, opath))
-
-                if not plot_jobs:
-                    continue
-
-                plot_results = await asyncio.gather(
-                    *[generate_plot(data, opath) for *_, data, opath in plot_jobs]
-                )
-
-                for (station, sid, y, mo, d, h, data, opath), success in zip(
-                    plot_jobs, plot_results
-                ):
-                    png_path = opath + ".png"
-                    if not success or not os.path.exists(png_path):
-                        continue
-
-                    time_label = f"{mo}-{d}-{y} {h}z"
-                    await send_sounding_embed(
-                        interaction=None,
-                        station_id=sid,
-                        label=station["name"],
-                        time_label=time_label,
-                        dark_mode=False,
-                        png_path=png_path,
-                        fallback_note=f" | Inside SPC Day 1 {labels_str} risk area",
-                        clean_data=data,
-                        channel=channel,
-                        type_label=f"{caption_prefix} Sounding",
-                        autopost_summary=True,
-                    )
-                    self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
+        # The newest sounding per station. New ones are found every 15 minutes,
+        # so older ones would only be a burst of history when the risk is raised.
+        available = await asyncio.gather(
+            *[
+                get_available_sounding_times_iem(s["icao"] or s["wmo"], hours_back=12)
+                for s in in_area
+            ]
+        )
+        await self._post_jobs(
+            [
+                self._raob_job(station, times[0], f"{caption_prefix} Sounding", caption)
+                for station, times in zip(in_area, available)
+                if times
+            ],
+            channel,
+        )
 
         # ── ACARS sweep ───────────────────────────────────────────────────
+        given_up = {k for k, n in self._plot_failures.items() if n >= MAX_PLOT_FAILURES}
         try:
-            acars_in_poly = await get_acars_profiles_in_polygon(
+            profiles = await get_acars_profiles_in_polygon(
                 polygon,
                 hours_back=2,
                 max_results=15,
-                exclude=self.bot.state.posted_soundings,
+                exclude=self.bot.state.posted_soundings | self._in_flight | given_up,
             )
         except Exception as e:
             logger.warning(f"ACARS poll failed: {e}")
-            acars_in_poly = []
-
-        acars_to_post = []
-        for p in acars_in_poly:
-            pkey = p.get("pkey")
-            if pkey and pkey not in self.bot.state.posted_soundings:
-                await self._mark_sounding_posted(pkey)
-                acars_to_post.append(p)
-
-        if acars_to_post:
-            logger.info(
-                f"Found {len(acars_to_post)} new ACARS profile(s) inside {labels_str} polygon"
-            )
-
-            async def _fetch_acars(p):
-                data = await fetch_acars_sounding(
-                    p["profile_id"], p["year"], p["month"], p["day"], p["acars_hour"]
-                )
-                return p, data
-
-            for i in range(0, len(acars_to_post), 3):
-                batch = acars_to_post[i : i + 3]
-                fetched = await asyncio.gather(*[_fetch_acars(p) for p in batch])
-
-                acars_plot_jobs = []
-                for p, data in fetched:
-                    if not data:
-                        continue
-                    opath = os.path.join(
-                        CACHE_DIR,
-                        f"acars_{p['airport']}_{p['year']}{p['month']}{p['day']}_{p['acars_hour']}z",
-                    )
-                    acars_plot_jobs.append((p, data, opath))
-
-                if not acars_plot_jobs:
-                    continue
-
-                acars_results = await asyncio.gather(
-                    *[generate_plot(data, opath) for _, data, opath in acars_plot_jobs]
-                )
-
-                for (p, data, opath), success in zip(acars_plot_jobs, acars_results):
-                    png_path = opath + ".png"
-                    if not success or not os.path.exists(png_path):
-                        continue
-
-                    await send_sounding_embed(
-                        interaction=None,
-                        station_id=p["airport"],
-                        label=p["airport"],
-                        time_label=p["time_label"],
-                        dark_mode=False,
-                        png_path=png_path,
-                        fallback_note=f" | Inside SPC Day 1 {labels_str} risk area",
-                        clean_data=data,
-                        channel=channel,
-                        is_acars=True,
-                        type_label=f"{caption_prefix} ACARS",
-                        autopost_summary=True,
-                    )
-                    self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
+            profiles = []
+        await self._post_jobs(
+            [self._acars_job(p, f"{caption_prefix} ACARS", caption) for p in profiles], channel
+        )
 
     @monitor_high_risk_soundings.after_loop
     async def after_high_risk_loop(self):
@@ -648,9 +594,18 @@ class SoundingCog(commands.Cog):
         time (any hour, not locked to 00z/12z), posts up to 3 RAOB + 2 ACARS.
         """
         await self._ensure_restored()
-        if yearly_key(watch_num) in self.bot.state.sounding_handled_watches:
+        if (
+            yearly_key(watch_num) in self.bot.state.sounding_handled_watches
+            or watch_num in self._watches_in_progress
+        ):
             return
+        self._watches_in_progress.add(watch_num)
+        try:
+            await self._post_soundings_for_watch(watch_num, nws_info, channel)
+        finally:
+            self._watches_in_progress.discard(watch_num)
 
+    async def _post_soundings_for_watch(self, watch_num: str, nws_info: dict, channel):
         # Use SOUNDING_CHANNEL_ID if configured, fallback to passed channel.
         # config.py may carry the ID as int or str, so cast for the lookup.
         target_channel = (
@@ -662,11 +617,10 @@ class SoundingCog(commands.Cog):
             logger.warning(f"No affected zones for watch #{watch_num} — skipping")
             return
 
-        await self._mark_watch_handled(watch_num)
         wtype = nws_info.get("type", "SVR") if isinstance(nws_info, dict) else "SVR"
         watch_label = "Tornado Watch" if wtype == "TORNADO" else "SVR Watch"
 
-        centroid = await get_watch_area_centroid(affected_zones)
+        centroid = await self._resolve_watch_centroid(watch_num, nws_info)
         if not centroid:
             logger.warning(f"Could not get centroid for watch #{watch_num}")
             return
@@ -678,144 +632,58 @@ class SoundingCog(commands.Cog):
             logger.exception(f"Failed to load station list: {e}")
             return
 
+        # Handled from here on: the loops retry any single sounding that fails.
+        await self._mark_watch_handled(watch_num)
+
         candidates = find_nearest_stations(lat, lon, stations_df, n=6)
         candidates = [s for s in candidates if s.get("icao") or s.get("wmo")]
-        verified = await filter_stations_with_data(candidates)
+        verified = (await filter_stations_with_data(candidates))[:3]
 
-        # ── Phase 1: gather IEM availability for all stations concurrently ──
-        async def _check_avail(station):
-            sid = station.get("icao") or station.get("wmo")
-            # Utilize per-hour data cached by prewarm_soundings_for_md
-            avail = await get_available_sounding_times_iem(sid, hours_back=24)
-            if not avail:
-                return None
-            y, mo, d, h = avail[0]
-            tkey = f"{y}-{mo}-{d}_{h}z"
-            pkey = f"raob:{sid}:{tkey}"
-            if pkey in self.bot.state.posted_soundings:
-                return None
-            # Claim atomically before returning so a concurrent task that runs
-            # during the gather's yield points cannot grab the same key.
-            # Use add_posted_sounding (persists to SQLite/Redis) so an
-            # exception between the in-memory claim and the batch persist
-            # below doesn't leave a ghost claim that vanishes on restart.
-            await self.bot.state.add_posted_sounding(pkey)
-            return station, sid, y, mo, d, h, tkey, pkey
-
-        avail_results = await asyncio.gather(*[_check_avail(s) for s in verified[:3]])
-        to_fetch = [r for r in avail_results if r]
-
-        # ── Phase 1: fetch all sounding data concurrently ─────────────────
-        async def _fetch_raob(station, sid, y, mo, d, h, tkey, pkey):
-            logger.info(f"Fetching {sid} {h}z near {watch_label} #{watch_num}")
-            data = await fetch_sounding(
-                sid,
-                y,
-                mo,
-                d,
-                h,
-                station_name=station["name"],
-                lat=station["lat"],
-                lon=station["lon"],
-            )
-            if not data:
-                logger.warning(f"No data for {sid} at {tkey}")
-            return station, sid, y, mo, d, h, data
-
-        fetch_results = await asyncio.gather(*[_fetch_raob(*r) for r in to_fetch])
-
-        # ── Phase 2: generate all plots concurrently (ProcessPoolExecutor) ─
-        plot_jobs = []
-        for station, sid, y, mo, d, h, data in fetch_results:
-            if not data:
-                continue
-            opath = os.path.join(CACHE_DIR, f"sounding_{sid}_{y}{mo}{d}_{h}z")
-            plot_jobs.append((station, sid, y, mo, d, h, data, opath))
-
-        plot_results = await asyncio.gather(
-            *[generate_plot(data, opath) for *_, data, opath in plot_jobs]
+        # Utilize per-hour data cached by prewarm_soundings_for_md
+        available = await asyncio.gather(
+            *[
+                get_available_sounding_times_iem(s.get("icao") or s.get("wmo"), hours_back=24)
+                for s in verified
+            ]
         )
-
-        for (station, sid, y, mo, d, h, data, opath), success in zip(plot_jobs, plot_results):
-            png_path = opath + ".png"
-            if not success or not os.path.exists(png_path):
-                continue
-            applicable = await self._watches_near(station["lat"], station["lon"])
-            watches_frag = self._format_watches_caption(applicable, watch_num, watch_label)
-
-            time_label = f"{mo}-{d}-{y} {h}z"
-            await send_sounding_embed(
-                interaction=None,
-                station_id=sid,
-                label=station["name"],
-                time_label=time_label,
-                dark_mode=False,
-                png_path=png_path,
-                fallback_note=f" | {watches_frag}",
-                clean_data=data,
-                channel=target_channel,  # type: ignore[arg-type]  # get_channel union incl. non-messageable
-                type_label="Auto Sounding",
-                autopost_summary=True,
-            )
-            self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
-
-        acars_profiles = await get_acars_profiles_near(lat, lon, max_dist_km=300, hours_back=1)
-        acars_eligible = []
-        for profile in acars_profiles[:2]:
-            pkey = profile.get("pkey")
-            if pkey and pkey not in self.bot.state.posted_soundings:
-                await self._mark_sounding_posted(pkey)
-                acars_eligible.append(profile)
-
-        async def _fetch_acars(p):
-            logger.info(f"Fetching ACARS {p['airport']} near {watch_label} #{watch_num}")  # noqa: B023  # immediate-use per-iteration closure
-            data = await fetch_acars_sounding(
-                p["profile_id"], p["year"], p["month"], p["day"], p["acars_hour"]
-            )
-            return p, data
-
-        acars_fetched = await asyncio.gather(*[_fetch_acars(p) for p in acars_eligible])
-
-        acars_plot_jobs = []
-        for p, data in acars_fetched:
-            if not data:
-                continue
-            opath = os.path.join(
-                CACHE_DIR,
-                f"acars_{p['airport']}_{p['year']}{p['month']}{p['day']}_{p['acars_hour']}z",
-            )
-            acars_plot_jobs.append((p, data, opath))
-
-        acars_plot_results = await asyncio.gather(
-            *[generate_plot(data, opath) for _, data, opath in acars_plot_jobs]
+        await self._post_jobs(
+            [
+                self._raob_job(
+                    s,
+                    times[0],
+                    "Auto Sounding",
+                    self._watch_caption(s["lat"], s["lon"], watch_num, watch_label),
+                )
+                for s, times in zip(verified, available)
+                if times
+            ],
+            target_channel,
         )
+        await self._post_acars_near_watch(lat, lon, watch_num, watch_label, target_channel)
 
-        for (p, data, opath), success in zip(acars_plot_jobs, acars_plot_results):
-            png_path = opath + ".png"
-            if not success or not os.path.exists(png_path):
-                continue
-            applicable = await self._watches_near(p["lat"], p["lon"])
-            watches_frag = self._format_watches_caption(applicable, watch_num, watch_label)
-
-            await send_sounding_embed(
-                interaction=None,
-                station_id=p["airport"],
-                label=p["airport"],
-                time_label=p["time_label"],
-                dark_mode=False,
-                png_path=png_path,
-                fallback_note=f" | {watches_frag}",
-                clean_data=data,
-                channel=target_channel,  # type: ignore[arg-type]  # get_channel union incl. non-messageable
-                is_acars=True,
-                type_label="Auto ACARS",
-                autopost_summary=True,
-            )
-            self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
+    async def _post_acars_near_watch(self, lat, lon, watch_num, watch_label, channel) -> None:
+        profiles = await get_acars_profiles_near(lat, lon, max_dist_km=300, hours_back=1)
+        await self._post_jobs(
+            [
+                self._acars_job(
+                    p,
+                    "Auto ACARS",
+                    self._watch_caption(p["lat"], p["lon"], watch_num, watch_label),
+                )
+                for p in profiles[:2]
+            ],
+            channel,
+        )
 
     @tasks.loop(minutes=30)
     async def auto_sounding_watches(self):
         """Post soundings for RAOB stations near active watches at 00z/12z."""
+        try:
+            await self._tick_auto_soundings()
+        except Exception as e:
+            logger.exception(f"Tick failed: {e}")
+
+    async def _tick_auto_soundings(self):
         if not self.bot.state.is_primary:
             return
         await self.bot.wait_until_ready()
@@ -823,8 +691,9 @@ class SoundingCog(commands.Cog):
         now = datetime.now(timezone.utc)
         hour = now.hour
 
-        # Only run within 30 minutes after 00z or 12z
-        if not ((0 <= hour < 1) or (12 <= hour < 13)):
+        # Soundings are published 45 minutes to a few hours after 00z and 12z.
+        # Keep trying until then.
+        if hour % 12 >= 3:
             return
 
         sounding_time = "00" if hour < 12 else "12"
@@ -851,13 +720,8 @@ class SoundingCog(commands.Cog):
         day = now.strftime("%d")
 
         for watch_num, info in list(self.bot.state.active_watches.items()):
-            affected_zones = info.get("affected_zones", []) if isinstance(info, dict) else []
-            if not affected_zones:
-                continue
-
-            centroid = await get_watch_area_centroid(affected_zones)
+            centroid = await self._resolve_watch_centroid(watch_num, info)
             if not centroid:
-                logger.warning(f"Could not get centroid for watch #{watch_num}")
                 continue
 
             lat, lon = centroid
@@ -872,119 +736,21 @@ class SoundingCog(commands.Cog):
             wtype = info.get("type", "SVR") if isinstance(info, dict) else "SVR"
             watch_label = "Tornado Watch" if wtype == "TORNADO" else "SVR Watch"
 
-            # Collect eligible stations and claim their post keys before
-            # launching parallel fetches to prevent double-posts.
-            eligible = []
-            for station in verified[:3]:
-                station_id = station.get("icao") or station.get("wmo")
-                pkey = f"raob:{station_id}:{time_key}"
-                if pkey not in self.bot.state.posted_soundings:
-                    await self._mark_sounding_posted(pkey)
-                    eligible.append((station, station_id))
-
-            # ── Phase 1: fetch all RAOB data concurrently ─────────────────
-            async def _fetch_std(station, sid):
-                logger.info(f"Fetching {sid} {sounding_time}z near {watch_label} #{watch_num}")  # noqa: B023  # immediate-use per-iteration closure
-                data = await fetch_sounding(sid, year, month, day, sounding_time)
-                if not data:
-                    logger.warning(f"No data for {sid} at {time_key}")
-                return station, sid, data
-
-            fetch_results = await asyncio.gather(*[_fetch_std(s, sid) for s, sid in eligible])
-
-            # ── Phase 2: generate all plots concurrently ───────────────────
-            import config as _cfg
-
-            plot_jobs = []
-            for station, sid, data in fetch_results:
-                if not data:
-                    continue
-                opath = os.path.join(
-                    _cfg.CACHE_DIR, f"sounding_{sid}_{year}{month}{day}_{sounding_time}z"
-                )
-                plot_jobs.append((station, sid, data, opath))
-
-            plot_results = await asyncio.gather(
-                *[generate_plot(data, opath) for *_, data, opath in plot_jobs]
+            await self._post_jobs(
+                [
+                    self._raob_job(
+                        s,
+                        (year, month, day, sounding_time),
+                        "Auto Sounding",
+                        self._watch_caption(s["lat"], s["lon"], watch_num, watch_label),
+                    )
+                    for s in verified[:3]
+                ],
+                channel,
             )
-
-            for (station, sid, data, opath), success in zip(plot_jobs, plot_results):
-                png_path = opath + ".png"
-                if not success or not os.path.exists(png_path):
-                    continue
-                applicable = await self._watches_near(station["lat"], station["lon"])
-                watches_frag = self._format_watches_caption(applicable, watch_num, watch_label)
-
-                time_label = f"{month}-{day}-{year} {sounding_time}z"
-                await send_sounding_embed(
-                    interaction=None,
-                    station_id=sid,
-                    label=station["name"],
-                    time_label=time_label,
-                    dark_mode=False,
-                    png_path=png_path,
-                    fallback_note=f" | {watches_frag}",
-                    clean_data=data,
-                    channel=channel,
-                    type_label="Auto Sounding",
-                    autopost_summary=True,
-                )
-                self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
-
-            # ── ACARS auto-posting ────────────────────────────────────────────
-            acars_profiles = await get_acars_profiles_near(lat, lon, max_dist_km=300, hours_back=1)
-            acars_eligible2 = []
-            for profile in acars_profiles[:2]:
-                pkey = profile.get("pkey")
-                if pkey and pkey not in self.bot.state.posted_soundings:
-                    await self._mark_sounding_posted(pkey)
-                    acars_eligible2.append(profile)
-
-            async def _fetch_acars2(p):
-                logger.info(f"Fetching ACARS {p['airport']} near {watch_label} #{watch_num}")  # noqa: B023  # immediate-use per-iteration closure
-                data = await fetch_acars_sounding(
-                    p["profile_id"], p["year"], p["month"], p["day"], p["acars_hour"]
-                )
-                return p, data
-
-            acars_fetched2 = await asyncio.gather(*[_fetch_acars2(p) for p in acars_eligible2])
-
-            acars_plot_jobs2 = []
-            for p, data in acars_fetched2:
-                if not data:
-                    continue
-                opath = os.path.join(
-                    _cfg.CACHE_DIR,
-                    f"acars_{p['airport']}_{p['year']}{p['month']}{p['day']}_{p['acars_hour']}z",
-                )
-                acars_plot_jobs2.append((p, data, opath))
-
-            acars_plot_results2 = await asyncio.gather(
-                *[generate_plot(data, opath) for _, data, opath in acars_plot_jobs2]
-            )
-
-            for (p, data, opath), success in zip(acars_plot_jobs2, acars_plot_results2):
-                png_path = opath + ".png"
-                if not success or not os.path.exists(png_path):
-                    continue
-                applicable = await self._watches_near(p["lat"], p["lon"])
-                watches_frag = self._format_watches_caption(applicable, watch_num, watch_label)
-
-                await send_sounding_embed(
-                    interaction=None,
-                    station_id=p["airport"],
-                    label=p["airport"],
-                    time_label=p["time_label"],
-                    dark_mode=False,
-                    png_path=png_path,
-                    fallback_note=f" | {watches_frag}",
-                    clean_data=data,
-                    channel=channel,
-                    is_acars=True,
-                    type_label="Auto ACARS",
-                    autopost_summary=True,
-                )
-                self.bot.state.last_post_times["sounding"] = datetime.now(timezone.utc)
+            # Aircraft profiles are there on the hour, so once is enough.
+            if hour % 12 == 0:
+                await self._post_acars_near_watch(lat, lon, watch_num, watch_label, channel)
 
     @discord.app_commands.command(
         name="sounding",
