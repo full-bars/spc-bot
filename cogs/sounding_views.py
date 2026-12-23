@@ -5,7 +5,7 @@ import asyncio
 import logging
 import os
 import re
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import discord
 from discord import ButtonStyle
@@ -103,7 +103,16 @@ async def post_sounding(
             await interaction.followup.send(embed=thinking_embed, ephemeral=True)
             status_msg = await interaction.original_response()
 
-        clean_data = await fetch_sounding(station_id, y, mo, d, h)
+        clean_data = await fetch_sounding(
+            station_id,
+            y,
+            mo,
+            d,
+            h,
+            station_name=station["name"],
+            lat=station.get("lat", 0),
+            lon=station.get("lon", 0),
+        )
         if clean_data:
             used_year, used_month, used_day, used_hour = y, mo, d, h
             if (y, mo, d, h) != (year, month, day, hour):
@@ -145,8 +154,9 @@ async def post_sounding(
         logger.debug(f"[SOUNDING] Fast placeholder failed: {e}")
 
     # Send placeholder immediately (or skip straight to full if it failed)
+    placeholder = None
     if fast_png:
-        await send_sounding_embed(
+        placeholder = await send_sounding_embed(
             interaction,
             station_id,
             label,
@@ -163,12 +173,19 @@ async def post_sounding(
     success = await generate_plot(clean_data, output_path, dark_mode)
 
     png_path = output_path + ".png"
-    if success and os.path.exists(png_path):
-        if fast_png:
-            # Upgrade the placeholder
-            await _upgrade_message_with_plot(
-                interaction, station_id, label, time_label, dark_mode, png_path, fallback_note
+    if not success or not os.path.exists(png_path):
+        note = "⚠️ The full plot could not be drawn."
+        if placeholder:
+            await placeholder.edit(content=f"{placeholder.content}\n{note}")
+        elif status_msg:
+            await status_msg.edit(
+                embed=discord.Embed(
+                    title="❌ Plot Failed", description=note, color=discord.Color.red()
+                )
             )
+    else:
+        if placeholder:
+            await placeholder.edit(attachments=[discord.File(png_path)])
         else:
             # Fast plot failed — send the full plot now
             await send_sounding_embed(
@@ -199,8 +216,13 @@ async def send_sounding_embed(
     is_acars: bool = False,
     type_label: Optional[str] = None,
     autopost_summary: bool = False,
-):
-    """Helper to build and send the final sounding post with AI Analysis button."""
+    on_sent: Optional[Callable[[], Awaitable[None]]] = None,
+) -> Optional[discord.Message]:
+    """Helper to build and send the final sounding post with AI Analysis button.
+
+    Returns the message, or None when it could not be sent. ``on_sent`` is
+    awaited as soon as Discord accepts it, before the AI summary is made.
+    """
     mode_label = "🌙 Dark" if dark_mode else "☀️ Light"
 
     # Extract source from clean_data if provided
@@ -233,8 +255,10 @@ async def send_sounding_embed(
 
     if not target:
         logger.error(f"[SOUNDING] No target channel for {station_id}")
-        return
+        return None
 
+    sounding_msg: Optional[discord.Message] = None
+    cache_key = None
     try:
         if status_msg:
             try:
@@ -253,7 +277,6 @@ async def send_sounding_embed(
         view = None
         if clean_data:
             fname = os.path.basename(png_path)
-            cache_key = None
             if is_acars:
                 # acars_{airport}_{year}{month}{day}_{acars_hour}z
                 m = re.search(rf"acars_{re.escape(station_id)}_(\d{{8}})_(\d{{2}})z", fname)
@@ -310,6 +333,8 @@ async def send_sounding_embed(
                 else:
                     raise
         logger.info(f"[SOUNDING] Posted {station_id} {time_label}")
+        if on_sent is not None:
+            await on_sent()
 
         # Autopost AI summary if enabled and cache_key was available
         if autopost_summary and cache_key and clean_data:
@@ -330,29 +355,9 @@ async def send_sounding_embed(
                     location_name=label,
                 )
     except Exception as e:
-        logger.exception(f"[SOUNDING] Failed to post: {e}")
-
-
-async def _upgrade_message_with_plot(
-    interaction, station_id, label, time_label, dark_mode, png_path, fallback_note
-):
-    """Replace the last bot message's placeholder plot with the full SounderPy plot."""
-    try:
-        chan = interaction.channel
-        if not chan:
-            return False
-        mode_label = "🌙 Dark" if dark_mode else "☀️ Light"
-        caption = f"**RAOB Sounding — {label}**\nValid: {time_label} | {mode_label}{fallback_note}"
-        async for m in chan.history(limit=10):
-            if m.author == interaction.client.user:
-                try:
-                    await m.edit(content=caption, attachments=[discord.File(png_path)])
-                    return True
-                except discord.HTTPException:
-                    continue
-    except Exception:
-        pass
-    return False
+        step = "finish" if sounding_msg else "post"
+        logger.exception(f"[SOUNDING] Failed to {step} {station_id} {time_label}: {e}")
+    return sounding_msg
 
 
 # ── Time selection view ───────────────────────────────────────────────────────
@@ -520,7 +525,7 @@ class CombinedSoundingView(View):
         self.clear_items()
         row = 0
 
-        # RAOB station buttons (Row 0-1)
+        # RAOB station buttons (rows 0-2)
         for _i, station in enumerate(self.raob_stations[:3]):
             sid = station.get("icao") or station.get("wmo")
             label = f"📡 {station['name']} ({sid})"
@@ -609,13 +614,11 @@ class CombinedSoundingView(View):
             self.add_item(btn)
             row = min(row + 1, 2)
 
-        # ACARS profile buttons (Row 2-3)
+        # ACARS profile buttons (row 3). Discord allows five buttons in a row.
         if self.acars_profiles:
-            # Skip to next row block for ACARS
-            row = 2
-            for i, profile in enumerate(self.acars_profiles[:5]):
+            for profile in self.acars_profiles[:5]:
                 label = f"✈️ {profile['airport']} ({profile['time_label']})"
-                btn = Button(label=label[:80], style=ButtonStyle.green, row=row)
+                btn = Button(label=label[:80], style=ButtonStyle.green, row=3)
 
                 async def acars_cb(interaction, p=profile):
                     loading_embed = discord.Embed(
@@ -671,8 +674,6 @@ class CombinedSoundingView(View):
 
                 btn.callback = acars_cb
                 self.add_item(btn)
-                if (i + 1) % 5 == 0:
-                    row += 1  # Wrap to next row after 5
 
         # Mode toggle button in its own row (Row 4)
         target_mode = "Light" if self.dark_mode else "Dark"

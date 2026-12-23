@@ -92,3 +92,30 @@ async def test_sounding_plot_view():
     view = SoundingPlotView("cache_key_123")
     assert len(view.children) == 1
     assert view.children[0].custom_id == "ai_snd:cache_key_123"
+
+
+async def test_combined_view_fits_the_largest_search_result(mock_interaction):
+    raob = [{"icao": f"KAA{i}", "name": "X", "lat": 35.0, "lon": -97.0} for i in range(3)]
+    acars = [{"airport": f"A{i}", "time_label": "12:00z"} for i in range(5)]
+    view = CombinedSoundingView(raob, acars, None, False, mock_interaction.user)
+    assert len(view.children) == 9
+
+
+@pytest.mark.parametrize("fast_plot_works", [True, False])
+async def test_post_sounding_says_when_the_plot_failed(mock_interaction, fast_plot_works):
+    placeholder = MagicMock(content="caption", edit=AsyncMock())
+    status = MagicMock(edit=AsyncMock())
+    fast = MagicMock(side_effect=None if fast_plot_works else ValueError)
+    with patch("cogs.sounding_views.fetch_sounding", AsyncMock(return_value={"p": 1})), patch(
+        "cogs.sounding_views._plot_skewt_fast", fast
+    ), patch("cogs.sounding_views.generate_plot", AsyncMock(return_value=False)), patch(
+        "cogs.sounding_views.send_sounding_embed", AsyncMock(return_value=placeholder)
+    ):
+        station = {"icao": "KZZZ", "name": "Test"}
+        await post_sounding(
+            mock_interaction, station, "2020", "05", "20", "00", False, status_msg=status
+        )
+    if fast_plot_works:
+        assert "could not be drawn" in placeholder.edit.await_args.kwargs["content"]
+    else:
+        assert "Plot Failed" in status.edit.await_args.kwargs["embed"].title
