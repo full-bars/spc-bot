@@ -15,7 +15,9 @@ Env:
                       (default 2 — the known stripped-Go false-positive band)
   VT_UPLOAD           "0" to never upload (lookup-only, useful on PRs)
   VT_POLL_WAIT        seconds between analysis polls (default 12)
-  VT_POLL_MAX         max polls before timeout (default 20)
+  VT_POLL_MAX         max polls before timeout (default 50)
+  VT_TIMEOUT_OK       "1" to warn and pass when an analysis does not finish in
+                      time (default: exit 2). Detections still fail.
   VT_SUMMARY_FILE     path: append a markdown proof block (per-file
                       verdicts + VT links + CI run ref) to this file
 
@@ -33,10 +35,11 @@ import urllib.error
 
 API = "https://www.virustotal.com/api/v3"
 POLL_WAIT = float(os.environ.get("VT_POLL_WAIT", "12"))
-POLL_MAX = int(os.environ.get("VT_POLL_MAX", "20"))
+POLL_MAX = int(os.environ.get("VT_POLL_MAX", "50"))
 FAIL_THRESHOLD = int(os.environ.get("VT_FAIL_THRESHOLD", "10"))
 REVIEW_THRESHOLD = int(os.environ.get("VT_REVIEW_THRESHOLD", "2"))
 UPLOAD = os.environ.get("VT_UPLOAD", "1") != "0"
+TIMEOUT_OK = os.environ.get("VT_TIMEOUT_OK", "0") == "1"
 SUMMARY_FILE = os.environ.get("VT_SUMMARY_FILE", "")
 
 
@@ -112,13 +115,25 @@ def scan_file(path: str) -> int:
         stats = {}
         for i in range(1, POLL_MAX + 1):
             time.sleep(POLL_WAIT)
-            c, b = api(f"/analyses/{analysis_id}")
+            try:
+                _, b = api(f"/analyses/{analysis_id}")
+            except OSError as e:
+                # One dropped poll says nothing about the file. Ask again.
+                print(f"  poll {i} failed: {type(e).__name__}", flush=True)
+                b = {}
             status = b.get("data", {}).get("attributes", {}).get("status")
             if status == "completed":
                 stats = b.get("data", {}).get("attributes", {}).get("stats", {})
                 verdict = "uploaded"
                 break
             if i == POLL_MAX:
+                if TIMEOUT_OK:
+                    print(
+                        f"::warning::VirusTotal did not finish analysing "
+                        f"{os.path.basename(path)}; no verdict for this run",
+                        flush=True,
+                    )
+                    return 0
                 print("  ANALYSIS TIMEOUT", flush=True)
                 return 2
     else:
