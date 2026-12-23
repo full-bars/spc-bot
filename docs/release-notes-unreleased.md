@@ -1,51 +1,63 @@
-# v5.51.0: SPC Day 4-8 Twice-Daily & Warning/Image Reliability
+# v5.52.0: Rust Weather Wire, New Debris Score & Sounding Reliability
 
-This release updates the SPC Day 4-8 source for the twice-daily SWOD48 issuances. It also improves warning delivery, cancellation handling, image validation, outlook-cache pruning, Gemini model fallback and hodograph wind profiles.
-
-🌤️ **Features & Capabilities**
-- **SPC Day 4-8 source moved. Twice-daily issuances are supported.** SWOD48 moved from `/products/exper/day4-8/` to `/products/outlook/`. The aggregate graphic is `day48prob.gif`. The latest text page is `day48otlk.html`. SPC issues Day 4-8 at `0900 UTC` (daylight saving time), `1000 UTC` (standard time) and `2130 UTC` (daily). The 30-minute `auto_post_spc48` poll and content-hash deduplication catch both issuances. No duplicate posts occur.
+This release makes the Rust NWWS-OI client work and makes it the default. It rebuilds the experimental debris score on `/radar`, fixes sounding plots and auto-posting, and closes several gaps in warning delivery.
 
 > [!IMPORTANT]
-> SPC moved SWOD48 to `/products/outlook/`. Older builds read the previous path and miss the new issuances.
-- **The Gemini fallback model is configurable.** `GEMINI_MODEL` sets the first model. `GEMINI_FALLBACK_MODEL` sets a second model. The bot tries the second model when the first returns no usable result. Each model has its own circuit-breaker scope.
+> After you pull, run `pip install -r requirements.txt`, rebuild the Rust extension (`pip install .`) and rebuild the radar renderer (`cargo build --release -p radar_gif`). The bot now warns at startup when installed packages are behind.
 
-> [!TIP]
-> `GEMINI_FALLBACK_MODEL` is empty by default. Nothing changes until it is set.
+📡 **Weather Wire**
+- **The Rust client receives products.** A malformed element from one room member ended the connection on every join. In a test on a live server, the old client received nothing and the fixed client received 61 products in about a minute.
+- **One client runs at a time.** Rust is the default. Python takes over after 3 minutes of silence and stops when Rust recovers. `/status` shows which one is delivering.
 
-🌪️ **Hodographs**
-- **Wind profiles and storm motion are improved.** Repeated wind-profile heights are handled. Equal heights keep a stable order. Surface-based storm motion availability is fixed.
+🌪️ **Radar**
+- **The PTDS debris score is rebuilt.** It looks for debris first and then needs a velocity couplet at the same place. It shows the location and the measured values. It is an index from 0 to 100, not a probability.
 
-☔ **Fixes & Patches**
-- **Truncated PNG and JPEG images are rejected.** Partial outlook PNGs (for example, 16 KiB files from SPC) passed validation before, because only GIF `0x3B` trailers were checked. HTTP `ETag` and `Last-Modified` validators were also cached before validation. Python (`is_placeholder_image`) and Rust (`validate_image_cache_batch`) now check the PNG `IEND` trailer and the JPEG `0xFFD9` marker. Validators are stored only after validation passes. Partial files are retried on the next poll.
-- **A failed send no longer silences a warning.** The product claim is released when no message returns. The claim is kept when the message was sent but later bookkeeping failed.
-- **A failed update no longer hides a live warning from its cancellation.** A failed update releases only the product claim. The warning stays active until its end state arrives.
-- **Cancellation handling is safer.** Each cancellation is claimed once. Failed sends are retried on later polls. `CAN`, `EXP` and disappeared warnings cannot double-post. Each warning has its own retry budget. Discord outages and unavailable guilds stay retryable. Cases that can never post are concluded.
-- **Cancellation retries are bounded.** The limit is 30 attempts (about 15 minutes at 30 s polling). After that, the bot logs an error and the original warning stays visible. A warning that reappears gets a new budget.
+> [!WARNING]
+> PTDS is experimental. A low score does not rule out a tornado. Follow National Weather Service warnings.
 
-> [!IMPORTANT]
-> The old budget was 5 attempts (about 2.5 minutes). The new budget is 30 attempts, so a retried cancellation can take up to 15 minutes to give up.
-- **Canadian products no longer waste retries on images that cannot exist.** IEM cannot plot these offices, so they are skipped. HTTP 400 is final. HTTP 404 stays retryable, because the map can still be in generation. Warning text is not delayed by image generation.
-- **The outlook version cache is pruned daily.** `cache/outlook_versions` is pruned at 48 hours. The newest version of each product is always kept. The scan runs off the event loop and continues after per-file errors.
+🎈 **Soundings**
+- **Plots work again.** Aircraft soundings that stop below about 6 km crashed the plot. With SounderPy 3.3, every plot would have failed.
+- **Automatic soundings are no longer lost.** A sounding counts as posted only after Discord accepts it.
+- **No more bursts of old soundings** when a watch or a risk area appears.
+- **More complete data.** IEM profiles keep all temperature levels, and the AI analysis gets STP, SCP, DCAPE, ECAPE, LFC and the effective inflow layer.
+- **Better placement.** Watch soundings are chosen around the whole watch.
+- **`/sounding` works in areas with many airports**, and one crashed plot no longer stops all plots.
+
+☔ **Warnings & Delivery**
+- **Missing channel permissions are visible** in `/displaysetup` and `/status`, with an alert.
+- **Warning follow-ups, partial cancellations and subscriber alerts are delivered.**
+- **Tropical products from NWWS reach the tracker.**
+- **Tornado watches are no longer labelled severe thunderstorm.**
+- **Environment Canada statements are readable.**
 
 ☁️ **Chores & Maintenance**
-- Dependencies updated: `pyo3` 0.30.1, `rstar` 0.14.0, `rustls` 0.23.46, `pydantic` >=2.14.3, `aiohttp` 3.14.5, `pytz` 2026.6, `tenacity` >=9.2.1, `pytest` >=9.2.0, `pytest-asyncio` >=1.4.1.post1, `fakeredis[lua]` >=2.41.0, `mypy` >=2.4.1, `ruff` >=0.17.7, `sounderpy` >=3.3.0, cargo minor/patch group, and the `python:3.13-slim-trixie` digest.
-- CI: ARM64 Docker builds now use the GitHub-hosted `ubuntu-24.04-arm` runner instead of the self-hosted runner.
-- CI: Dependabot keeps the Python base image on 3.13 and accepts digest and patch updates only.
-- Docs updated: SPC Day 4-8 schedule, source and archive; contributor auto-posting notes; Gemini environment examples; `CHANGELOG.md`.
+- The Docker image no longer carries a vulnerable vendored `msgpack` (CVE-2026-114613). This was prepared as 5.51.1 and ships here.
+- CI: a slow VirusTotal analysis no longer stops the tests. A real detection still fails the build.
+- Proxy credentials are masked in logs.
+- `CHANGELOG.md` lists every change.
 
 --------
 
 ## What's Changed
 
-• **Reject truncated PNG/JPEG images and defer validator caching** by @full-bars in https://github.com/full-bars/spc-bot/commit/bf78e9b
-• **SPC Day 4-8 twice-daily updates** by @full-bars in https://github.com/full-bars/spc-bot/pull/732
-• **Release unsent warning claims, skip unplottable images, prune outlook versions** by @full-bars in https://github.com/full-bars/spc-bot/pull/710
-• **Configure Gemini model and fall through to a second one** by @full-bars in https://github.com/full-bars/spc-bot/pull/711
-• **Prevent duplicate warning cancellations** by @full-bars in https://github.com/full-bars/spc-bot/pull/712
-• **Give retried cancellations a realistic budget** by @full-bars in https://github.com/full-bars/spc-bot/pull/714
-• **Hodograph wind profile and storm motion improvements** by @full-bars in https://github.com/full-bars/spc-bot/commit/ddd3249
-• **Use GitHub-hosted ARM64 runner** by @full-bars in https://github.com/full-bars/spc-bot/pull/733
-• **pyo3, rstar, pydantic, pytest, pytest-asyncio updates** by @full-bars in https://github.com/full-bars/spc-bot/pull/722
-• **Dependency updates (python group, tenacity, fakeredis, mypy, cargo, rustls, python image, ruff, pytest-asyncio, pydantic, sounderpy)** by @app/dependabot in https://github.com/full-bars/spc-bot/pull/703, #705, #706, #707, #708, #713, #715, #721, #723, #724, #725, #727, #728, #729, #730, #731, #734, #735, #736
+• **Upgrade pip in the runtime stage to clear the vendored msgpack CVE** by @full-bars in https://github.com/full-bars/spc-bot/commit/33315f1
+• **Show and alert on posting permissions; keep alerts and dedup working** by @full-bars in https://github.com/full-bars/spc-bot/commit/b5f6d4c
+• **Deliver warning revisions, partial cancellations and subscriber alerts** by @full-bars in https://github.com/full-bars/spc-bot/commit/b81bb4d
+• **Tropical routing, watch type, event matching, IEM alert and log redaction** by @full-bars in https://github.com/full-bars/spc-bot/commit/5120627
+• **Readable Environment Canada bulletins** by @full-bars in https://github.com/full-bars/spc-bot/commit/3ee9e9d
+• **Radar velocity cut, sounding layer maths, parser crash and feed status** by @full-bars in https://github.com/full-bars/spc-bot/commit/8836c81
+• **Keep the Rust NWWS feed connected; Python only as a fallback** by @full-bars in https://github.com/full-bars/spc-bot/commit/971ebfe
+• **Rebuild the PTDS debris score** by @full-bars in https://github.com/full-bars/spc-bot/commit/747b29c
+• **Give PTDS its own embed field** by @full-bars in https://github.com/full-bars/spc-bot/commit/703bb53
+• **Plot shallow profiles and work with SounderPy 3.3** by @full-bars in https://github.com/full-bars/spc-bot/commit/b9969b0
+• **Replace dead and stuck plot workers** by @full-bars in https://github.com/full-bars/spc-bot/commit/82ab998
+• **Keep full profiles and compute all AI parameters** by @full-bars in https://github.com/full-bars/spc-bot/commit/f95a24c
+• **Do not cache failed availability checks** by @full-bars in https://github.com/full-bars/spc-bot/commit/cb63b59
+• **Find the watch centre from every office's counties** by @full-bars in https://github.com/full-bars/spc-bot/commit/2de9739
+• **Bound the aircraft search and use the newest profiles** by @full-bars in https://github.com/full-bars/spc-bot/commit/403dee4
+• **Fit all buttons and report failed plots** by @full-bars in https://github.com/full-bars/spc-bot/commit/ecc3795
+• **Save a sounding as posted only after it was sent** by @full-bars in https://github.com/full-bars/spc-bot/commit/677f618
+• **Compute hodograph parameters off the event loop** by @full-bars in https://github.com/full-bars/spc-bot/commit/d32bcd6
+• **Run VirusTotal after the tests and tolerate a slow analysis** by @full-bars in https://github.com/full-bars/spc-bot/commit/a45b94f
 
-**Full Changelog**: https://github.com/full-bars/spc-bot/compare/v5.50.2...HEAD
+**Full Changelog**: https://github.com/full-bars/spc-bot/compare/v5.51.0...v5.52.0

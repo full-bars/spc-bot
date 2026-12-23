@@ -31,6 +31,7 @@ SPCBot uses Discord Slash Commands for all user interactions. Commands are organ
 | Command | Description | Parameters |
 |---|---|---|
 | `/sounding` | Plot observed RAOB/ACARS soundings. | `location`, `time`, `dark` |
+| `/radar` | Live single-site radar loop. `product` includes experimental PTDS, a debris signature index from 0 to 100 (not a probability). | `site`, `product`, `frames`, `zoom`, `show_rotation` |
 | `/hodograph` | Generate VWP hodographs for NEXRAD/TDWR sites. | `site` |
 | `/verify` | View WFO warning verification metrics (IEM Cow). | `wfo`, `days`, `phenomena` |
 | `/riskmap` | Generate a historical SPC Day 1 categorical risk-frequency map. | `threshold`, `state`, `years` |
@@ -46,7 +47,7 @@ Some analytics commands expose experimental IEM Autoplot workflows and are still
 |---|---|---|
 | `/enablewarnings` | Enable warning posting for the current channel (or a specified channel). Setting persists to the state store. | `channel` (optional) |
 | `/disablewarnings` | Disable warning posting for the current channel. | None |
-| `/displaysetup` | Show the current per-type channel routing configuration (TOR/SVR/FFW/SPS channel assignments and enabled state). | None |
+| `/displaysetup` | Show every posting destination with its channel, its enabled state and any missing permission. | None |
 
 ## 🧪 Models & System
 | Command | Description | Parameters |

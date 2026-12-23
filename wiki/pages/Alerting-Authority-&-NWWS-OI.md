@@ -9,6 +9,13 @@ The **National Weather Service Weather Wire Service Open Interface** is a satell
 - **Reliability:** By connecting directly to `nwws-oi.weather.gov`, the bot receives raw text products as they are issued.
 - **Usage:** Primarily used for `TOR`, `SVR`, and `FFW` warnings, as well as `SVS` updates and `PNS` damage surveys.
 
+### Which client is used
+The bot has two NWWS-OI clients and runs one at a time.
+- **Rust (default)** when the `spc_rust_core` extension is built.
+- **Python** as the fallback. It starts after 3 minutes without a product from Rust and stops when Rust delivers again. Hosts without the Rust extension use it all the time.
+
+`/status` shows which client is delivering.
+
 ## 🥈 Silver Standard: IEMBot (XMPP/JSON)
 
 The **Iowa Environmental Mesonet (IEM)** provides a robust real-time feed of NWS products via their `iembot` service.

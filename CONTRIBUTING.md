@@ -77,7 +77,7 @@ or inline where invoked, not into the configured channels.
 | `/download` | Open the NEXRAD Level 2 radar downloader UI. Optional `sites` (space or comma separated codes e.g. `KICT KUEX`), `time` (Last 1h/2h/3h/4h), and `count` (number of most recent files) for quick-start without interactive flow. |
 | `/downloaderstatus` | Check AWS downloader and S3 latency |
 | `/radarhistory` | Generate an animated historical radar reflectivity loop for any location and time. Parameters: `location` (city/state, zip, or coordinates), `date` (YYYY-MM-DD), `time` (local, e.g. `7:10 PM` or `19:10`), `timezone`, and optional `frames` (default 6, max 30) and `interval` (minutes between frames, default 5). Geocodes via OSM Nominatim, finds the nearest NEXRAD site via the R-tree spatial index, and fetches IEM national composite N0Q frames. |
-| `/radar` | Generate a live single-site NEXRAD Level II radar loop via the `radar_gif` Rust crate (BowEcho `nexrad_io`/`render2d`). Parameters: `site` (4-letter NEXRAD/TDWR ID), `product` (Reflectivity, Velocity, Spectrum Width, ZDR, CC, PHIDP, KDP, or experimental PTDS), `frames` (2–20, default 6), `zoom` (Storm-Scale ~75km, Regional ~150km default, Wide ~300km, Full Range ~460km), and `show_rotation` (default on — overlays Stumpf/Mitchell mesocyclone/TVS detection with Vrot/ΔV labels and reports the loop's peak rotation). |
+| `/radar` | Generate a live single-site NEXRAD Level II radar loop via the `radar_gif` Rust crate (BowEcho `nexrad_io`/`render2d`). Parameters: `site` (4-letter NEXRAD/TDWR ID), `product` (Reflectivity, Velocity, Spectrum Width, ZDR, CC, PHIDP, KDP, or experimental PTDS, a 0–100 debris signature index that needs a velocity couplet at the debris and is not a probability), `frames` (2–20, default 6), `zoom` (Storm-Scale ~75km, Regional ~150km default, Wide ~300km, Full Range ~460km), and `show_rotation` (default on — overlays Stumpf/Mitchell mesocyclone/TVS detection with Vrot/ΔV labels and reports the loop's peak rotation). |
 | `/hodograph` | Generate a VWP hodograph for any NEXRAD or TDWR site. Accepts a 4-letter site ID (e.g. `KTLX`). Displays the site's city/state alongside the code (e.g. **KOAX (Omaha, NE)**). Includes auto ASOS surface wind, storm parameter table, and persistent "🪄 AI Analysis" button for context-aware environmental assessment. |
 
 ### Analytics
@@ -182,7 +182,7 @@ scraping the SPC watch index HTML directly.
 
 ### NWWS-OI (XMPP) Authority
 
-`NWWSCog` maintains a persistent XMPP connection to `nwws-oi.weather.gov`. This is the bot's highest-authority data source, delivering raw NWS text products via push notification. 
+`NWWSCog` maintains a persistent XMPP connection to `nwws-oi.weather.gov`, using the Rust client by default and the Python client only while Rust is quiet or not built. This is the bot's highest-authority data source, delivering raw NWS text products via push notification. 
 
 **Application for Access:**
 To use NWWS-OI, you must apply for a user ID and password. The system is intended for "government, emergency management, and weather-sensitive organizations."

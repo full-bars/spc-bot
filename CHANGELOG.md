@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [5.52.0] - 2026-12-22
+
 ### Added
 - **Environment Canada statements are readable.** Areas, What, When and details are laid out, capitals are converted to sentence case and the reporting boilerplate is dropped.
 - **`/displaysetup` and `/status` show whether the bot can post.** `/displaysetup` lists every destination with its channel and any missing permission. `/status` has a Posting Channels field. A 5-minute check alerts once when a channel stops working, before a warning needs it, and again when access returns.
@@ -44,6 +46,11 @@ All notable changes to this project will be documented in this file.
 - **NWWS shows connected only once products arrive, with a correct queue depth and last-receipt times in `/status`.**
 - **Alerts raised outside `main.py` reach Discord.** `from main import send_bot_alert` loaded a second copy of the running script and failed, so permission, backoff and failover alerts were never sent. An unusable health channel now falls back to the developer and SPC channels, then the bot owner.
 - **Numbers reused in a new year are posted.** Watch, mesoscale discussion and sounding dedup keys carry the year from 2027. Warning dedup entries expire after 60 days; their rows are kept for statistics.
+
+## [5.51.1] - 2026-12-18
+
+### Fixed
+- **Docker image no longer fails the Trivy gate on a vendored `msgpack`.** The runtime stage kept the base image's `pip`, which vendors `msgpack` 1.1.2 (CVE-2026-114613, fixed in 1.2.3). The runtime stage now upgrades `pip` before installing wheels. The current `pip` vendors `msgpack` 1.2.4.
 
 ## [5.51.0] - 2026-12-18
 

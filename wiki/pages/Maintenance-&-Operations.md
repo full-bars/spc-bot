@@ -82,7 +82,7 @@ SPCBot includes an automatic **circuit breaker** to prevent cascading failures w
 ### NWWS-OI Disconnected
 Symptoms: `/status` shows NWWS disconnected or stale ping/throughput.
 
-1. Confirm the bot is still logged in and marked `PRIMARY`.
+1. Confirm the bot is still logged in and marked `PRIMARY`. `/status` names the client in use (Rust or Python fallback).
 2. Check `/logs` for XMPP authentication, roster, or reconnect errors.
 3. Confirm `NWWS_USER`, `NWWS_PASSWORD`, and `NWWS_SERVER` are set correctly.
 4. Keep IEMBot/API polling online as fallback; do not restart both HA nodes at once during active weather.

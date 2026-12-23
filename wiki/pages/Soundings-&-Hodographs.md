@@ -17,14 +17,17 @@ The `/sounding` command plots RAOB (weather balloon) and ACARS (aircraft) data u
 Sounding renders run in a dedicated **Heavy Sounding** executor with 4 concurrent worker processes, isolated from hodograph requests so that a slow or queued sounding plot never delays a hodograph update.
 
 - **Queue position feedback:** When all sounding workers are busy, the bot replies with "Plot Queued (Position X)…" and updates the message as the request advances through the queue. An `asyncio.Semaphore` controls concurrency.
+- **Worker recovery:** A crashed or stuck plot worker is replaced and the plot is tried again. Time spent waiting in the queue does not count against the plot's time limit.
+- **Shallow profiles:** Aircraft soundings that stop low still plot. Values that need more height show `NA`.
 - **Disk caching with hash dedup:** Rendered sounding images are cached to disk keyed by a hash of location + time + theme. Repeated requests for the same combination return the cached image immediately without re-rendering.
 
 ## 🌪️ Watch-Triggered Soundings
 
-The bot proactively monitors severe weather and automatically posts soundings:
-- **Issuance Trigger:** When an SPC Tornado or Severe Tstorm watch is issued, the bot immediately fetches and posts the nearest observed sounding.
-- **Synoptic Cycles:** During active watches, the bot automatically posts the 00z and 12z soundings for all stations near the watch area.
-- **Risk Sweep:** On **Moderate** or **High Risk** Day 1 outlooks, the bot sweeps RAOB stations and ACARS airports inside the active MDT/HIGH polygon as new data arrives.
+The bot monitors severe weather and posts soundings automatically:
+- **Issuance Trigger:** When an SPC Tornado or Severe Tstorm watch is issued, the bot posts soundings from the stations and aircraft nearest the whole watch area.
+- **During Watches:** New soundings from the last 6 hours are posted for stations near each active watch. Releases outside `00z` and `12z` are labelled special.
+- **Risk Sweep:** On **Moderate** or **High Risk** Day 1 outlooks, the bot posts the newest sounding for each RAOB station inside the polygon, and aircraft profiles (at most one per airport per hour).
+- **Retries:** A sounding counts as posted only after Discord accepts it. A sounding that is not published yet, or a failed send, is tried again. After three failed plots it is skipped until a restart.
 
 ## 🌀 VWP Hodographs (`/hodograph`)
 

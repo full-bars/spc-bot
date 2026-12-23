@@ -26,6 +26,7 @@ spc-bot/
 ├── utils/
 │   ├── http.py              # Async HTTP session management (centralized pooling, retry, conditional GET,
 │   │                        # direct-first IEM proxy pool, placeholder/error-page detection)
+│   ├── dependency_check.py  # Warns at startup when installed packages are behind requirements.txt
 │   ├── change_detection.py  # Content hashing and placeholder-image detection
 │   ├── cache.py             # Download orchestration; conditional-GET poll path (validators persist across restarts)
 │   ├── cache_utils.py       # TTL-based cache eviction with scheduled cleanup tasks (7-day default)
@@ -52,7 +53,7 @@ spc-bot/
 └── db.py                    # Async SQLite backend used internally by state_store as the durable mirror; also home of http_validators
 
 ├── cogs/
-│   ├── nwws.py              # NWWS-OI XMPP firehose; routes immediate warning/watch/MD triggers
+│   ├── nwws.py              # NWWS-OI XMPP firehose (Rust client by default, Python fallback); routes immediate warning/watch/MD triggers
 │   ├── analytics.py         # IEM analytics slash commands (/topstats, /verify, /riskmap, etc.)
 │   ├── recorder.py          # VAD forensics recorder and /archive search
 │   ├── outlooks.py          # SPC Day 1-3 and Day 4-8 auto-posting with AI summary autoposting
@@ -90,6 +91,8 @@ spc-bot/
 │   └── subscriptions.py     # User subscription management and preferences
 ├── config/
 │   └── logrotate.conf       # Optional external logrotate config: 50 MB files, 12-file retention, gzip -9 compression
+├── crates/radar_gif/        # Radar loop renderer for /radar (main.rs) and the PTDS debris score (ptds.rs)
+├── vendor/tokio-xmpp/       # Patched XMPP library used by the NWWS client (see vendor/README.md)
 ├── src_rust/
 │   ├── lib.rs               # PyO3 registry: module declarations + #[pymodule] registrations (71 LOC)
 │   ├── vad.rs               # VAD/VWP parser + hodograph math: vec2comp/comp2vec, compute_bunkers/SRH/DTM/critical_angle, shear_mag/sr_flow/clip_profile (+ unit tests)
@@ -107,7 +110,7 @@ spc-bot/
 │       ├── wsr88d.py        # Radar site info and filename utilities
 │       ├── asos.py          # ASOS surface wind fetching
 │       └── utils.py         # Shared exception types
-└── tests/                   # pytest suite (591 tests, see CONTRIBUTING.md)
+└── tests/                   # pytest suite (about 1,340 tests, see CONTRIBUTING.md)
     ├── conftest.py          # Fixtures: fake_bot (real BotState), isolated_db, global patches
     ├── test_analytics.py    # IEM analytics command URL/API behavior
     ├── test_fixtures.py     # Fixture invariants
