@@ -7,4 +7,4 @@ ruff>=0.17.8,<0.18.0
 bandit>=1.9.4,<2.0
 maturin>=1.13,<2.0
 mypy>=2.5.0,<3.0
-fakeredis[lua]>=2.41.0,<3.0
+fakeredis[lua]>=2.42.0,<3.0
